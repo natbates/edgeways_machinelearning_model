@@ -56,21 +56,40 @@ class MFCCLayer(layers.Layer):
 
 
 def build_classification_model(num_classes: int) -> tf.keras.Model:
-    """Build the end-to-end 1.5s speaker ID model."""
+    """Build the end-to-end speaker ID model using the configured window duration."""
     inputs = layers.Input(shape=(WINDOW_LENGTH,), name="audio_input_1p5s")
 
     x = MFCCLayer(name="mfccs")(inputs)
-    x = layers.Conv1D(64, 3, activation="relu")(x)
-    x = layers.MaxPooling1D(2)(x)
-    x = layers.Conv1D(128, 3, activation="relu")(x)
-    x = layers.MaxPooling1D(2)(x)
+    x = layers.Reshape((-1, NUM_MFCC))(x)
+
+    # 1D conv blocks with batch norm and residual connections
+    def conv_block(x, filters, kernel_size=3, pool_size=2):
+        y = layers.Conv1D(filters, kernel_size, padding="same")(x)
+        y = layers.BatchNormalization()(y)
+        y = layers.ReLU()(y)
+        y = layers.Conv1D(filters, kernel_size, padding="same")(y)
+        y = layers.BatchNormalization()(y)
+        y = layers.Add()([x, y]) if x.shape[-1] == filters else y
+        y = layers.ReLU()(y)
+        y = layers.MaxPooling1D(pool_size)(y)
+        return y
+
+    x = conv_block(x, 64)
+    x = conv_block(x, 128)
+    x = conv_block(x, 256)
+
     x = layers.GlobalAveragePooling1D()(x)
+    x = layers.Dense(256, activation="relu")(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.5)(x)
+
     embedding = layers.Dense(128, activation="relu", name="embedding")(x)
     x = layers.Dropout(0.5)(embedding)
     outputs = layers.Dense(num_classes, activation="softmax", name="output")(x)
 
     model = models.Model(inputs=inputs, outputs=outputs, name="speaker_id_1p5s_model")
-    model.compile(optimizer="adam", loss="sparse_categorical_crossentropy", metrics=["accuracy"])
+    optimizer = tf.keras.optimizers.Adam(learning_rate=0.0008)
+    model.compile(optimizer=optimizer, loss="sparse_categorical_crossentropy", metrics=["accuracy"])
     return model
 
 

@@ -3,7 +3,13 @@ from typing import Dict
 import numpy as np
 import librosa
 
-from .config import WINDOW_LENGTH, SAMPLE_RATE, NUM_PROFILE_SPEAKERS, SEGMENTS_PER_PROFILE
+from .config import (
+    WINDOW_LENGTH,
+    SAMPLE_RATE,
+    NUM_PROFILE_SPEAKERS,
+    SEGMENTS_PER_PROFILE,
+    UNKNOWN_LABEL,
+)
 
 
 def generate_voice_profiles(
@@ -19,6 +25,9 @@ def generate_voice_profiles(
     profiles: Dict[str, np.ndarray] = {}
 
     for speaker_id in unique_speakers:
+        if speaker_id == UNKNOWN_LABEL:
+            continue
+
         speaker_files = train_df[train_df["ID"] == speaker_id]["file_path"].tolist()
         if not speaker_files:
             continue

@@ -17,7 +17,7 @@ def run_live_demo(
 ) -> None:
     """Play a stitched conversation and print predictions in (near) real time.
 
-    For each 1.5s segment, this will:
+    For each segment, this will:
     - Play the audio through the default output device
     - Compute the embedding and cosine scores
     - Print predicted vs. actual speaker IDs and the similarity score
@@ -32,8 +32,10 @@ def run_live_demo(
     )
 
     num_full_segments = len(stream) // segment_length
-    print(f"Starting live demo for {num_full_segments} segments (1.5s each)...")
+    print(f"Starting live demo for {num_full_segments} segments ({segment_length / sample_rate:.1f}s each)...")
     print("You should hear the audio while seeing predictions printed.")
+
+    correct_count = 0
 
     for i in range(num_full_segments):
         start = i * segment_length
@@ -60,11 +62,16 @@ def run_live_demo(
             predicted = COSINE_UNKNOWN_LABEL
 
         actual = ground_truth[i] if i < len(ground_truth) else "?"
+        is_correct = predicted == actual
+        correct_count += int(is_correct)
 
         print(
             f"Segment {i+1}/{num_full_segments}: Predicted={predicted}, "
-            f"Actual={actual}, Cosine={best_score:.4f}"
+            f"Actual={actual}, Cosine={best_score:.4f}, "
+            f"Correct={is_correct}"
         )
 
-        # Block until playback of this segment finishes before moving on
         sd.wait()
+
+    accuracy_pct = (correct_count / num_full_segments) * 100 if num_full_segments > 0 else 0.0
+    print(f"Live demo accuracy: {accuracy_pct:.2f}% ({correct_count}/{num_full_segments})")

@@ -21,12 +21,16 @@ from speakerid.profiles import generate_voice_profiles
 from speakerid.demo import run_demo
 from speakerid.live_demo import run_live_demo
 from speakerid.model import MFCCLayer
+from speakerid.config import OUTPUT_DIR
 
 
 def main() -> int:
-    # 1. Locate Keras embedding model
+    # 1. Locate Keras embedding model in the configured output directory
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    keras_path = os.path.join(script_dir, "speaker_id_embedding_model.keras")
+    output_dir = os.path.join(script_dir, OUTPUT_DIR)
+    models_dir = os.path.join(output_dir, "models")
+    os.makedirs(models_dir, exist_ok=True)
+    keras_path = os.path.join(models_dir, "speaker_id_embedding_model.keras")
     if not os.path.isfile(keras_path):
         print(
             "Keras embedding model not found at",

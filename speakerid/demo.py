@@ -80,7 +80,7 @@ def run_demo(
     num_full_segments = len(stream) // segment_length
     matches = 0
 
-    print(f"Processing {num_full_segments} segments of stitched audio (1.5s each)...")
+    print(f"Processing {num_full_segments} segments of stitched audio ({WINDOW_LENGTH / SAMPLE_RATE:.1f}s each)...")
     print(f"{'Segment':<8} | {'Predicted ID':<15} | {'Actual ID':<15} | {'Cosine':<10} | Match")
     print("-" * 70)
 
