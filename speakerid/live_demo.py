@@ -3,8 +3,10 @@ from typing import Dict, List
 import numpy as np
 import sounddevice as sd
 
-from .config import WINDOW_LENGTH, SAMPLE_RATE, NUM_DEMO_SEGMENTS, COSINE_MIN_CONFIDENCE, COSINE_UNKNOWN_LABEL
-from .demo import generate_stitched_audio, cosine_similarity
+from .mfcc_extraction import extract_mfcc_from_waveform
+from .model import extract_model_embedding
+from .config import WINDOW_LENGTH, SAMPLE_RATE, NUM_DEMO_SEGMENTS, COSINE_MIN_CONFIDENCE, UNKNOWN_LABEL
+from .demo import generate_stitched_audio, cosine_similarity, normalize_embedding, is_voice, cohort_normalize_scores, smooth_prediction
 
 
 def run_live_demo(
@@ -36,6 +38,8 @@ def run_live_demo(
     print("You should hear the audio while seeing predictions printed.")
 
     correct_count = 0
+    last_predictions: List[str] = []
+    last_scores: List[float] = []
 
     for i in range(num_full_segments):
         start = i * segment_length
@@ -45,28 +49,49 @@ def run_live_demo(
         # Play audio for this segment
         sd.play(segment, samplerate=sample_rate, blocking=False)
 
-        # Run inference while/just after playback starts
-        segment_input = segment.reshape(1, segment_length)
-        emb = embedding_model.predict(segment_input, verbose=0)[0]
+        # Convert waveform to MFCC and run inference
+        segment_mfcc = extract_mfcc_from_waveform(segment)
+        segment_input = np.expand_dims(segment_mfcc, axis=0)
+        segment_input = np.expand_dims(segment_input, axis=-1)
 
-        best_score = -1.0
-        best_speaker = None
-        for speaker_id, profile_vec in voice_profiles.items():
-            score = cosine_similarity(emb, profile_vec)
-            if score > best_score:
-                best_score = score
-                best_speaker = speaker_id
+        if not is_voice(segment):
+            predicted = UNKNOWN_LABEL
+            best_score = 0.0
+        else:
+            emb_pred = embedding_model.predict(segment_input, verbose=0)
+            emb = extract_model_embedding(emb_pred)
+            if emb.ndim > 1:
+                emb = emb[0]
+            emb = normalize_embedding(emb)
 
-        predicted = best_speaker
-        if best_score < COSINE_MIN_CONFIDENCE:
-            predicted = COSINE_UNKNOWN_LABEL
+            score_list = []
+            speaker_list = list(voice_profiles.keys())
+            for profile_vec in voice_profiles.values():
+                score_list.append(cosine_similarity(emb, profile_vec))
+
+            norm_scores = cohort_normalize_scores(score_list)
+            best_idx = int(np.argmax(norm_scores))
+            best_score = float(score_list[best_idx])
+            best_speaker = speaker_list[best_idx]
+            predicted = best_speaker
+            if best_score < COSINE_MIN_CONFIDENCE:
+                predicted = UNKNOWN_LABEL
+
+        last_predictions.append(predicted)
+        last_scores.append(best_score)
+        if len(last_predictions) > 3:
+            last_predictions.pop(0)
+            last_scores.pop(0)
+
+        smoothed_predicted = smooth_prediction(last_predictions, last_scores, COSINE_MIN_CONFIDENCE)
 
         actual = ground_truth[i] if i < len(ground_truth) else "?"
-        is_correct = predicted == actual
+        is_correct = smoothed_predicted == actual
         correct_count += int(is_correct)
 
         print(
             f"Segment {i+1}/{num_full_segments}: Predicted={predicted}, "
+            f"Smoothed={smoothed_predicted}, "
             f"Actual={actual}, Cosine={best_score:.4f}, "
             f"Correct={is_correct}"
         )

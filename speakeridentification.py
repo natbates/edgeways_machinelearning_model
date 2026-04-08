@@ -1,10 +1,10 @@
-"""Speaker identification pipeline entrypoint (0.5s window, modularized).
+"""Speaker identification pipeline entrypoint (1s window, modularized).
 
 This script orchestrates the full workflow using the speakerid package:
 
 - Load LibriSpeech metadata and audio file paths
 - Create a stratified train/test split by speaker
-- Build and train a single 0.5-second end-to-end model
+- Build and train a single 1-second end-to-end model
 - Derive 128-d speaker embeddings and voice profiles
 - Run a stitched-stream cosine-similarity demo
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import shutil
 
 import librosa
 import numpy as np
@@ -38,21 +39,42 @@ from speakerid.config import (
     OUTPUT_DIR,
     OUTPUT_IMAGES_DIR,
     OUTPUT_MODELS_DIR,
+    OUTPUT_RESULTS_DIR,
+    OUTPUT_CORPUS_DIR,
     SAMPLE_RATE,
     UNKNOWN_LABEL,
+    COSINE_MIN_CONFIDENCE,
     DATA_ROOT,
+    DEBUG_MODE,
+    CLEAN_OUTPUT,
+    HYPERPARAM_TUNING,
+    OPEN_SET_MODE,
+    MFCC_TIME_STEPS,
+    NUM_MFCC,
 )
 from speakerid.data import build_master_dataframe, summarize_corpus, train_test_split_speakers
-from speakerid.model import build_classification_model, build_embedding_model
-from speakerid.training import create_datasets, train_model, generate_unknown_audio
+from speakerid.model import build_embedding_model
+from speakerid.mfcc_extraction import extract_mfcc_from_waveform
+from speakerid.training import create_datasets, train_embedding_model, hyperparameter_search, generate_unknown_audio
 from speakerid.profiles import generate_voice_profiles
-from speakerid.demo import run_demo
+from speakerid.demo import run_demo, run_open_set_evaluation
 from speakerid.live_demo import run_live_demo
 from speakerid.download import ensure_librispeech_available
 
 
+def get_output_path(*parts: str) -> str:
+    base = os.path.join(os.path.dirname(__file__), OUTPUT_DIR)
+    return os.path.join(base, *parts)
+
+
 def _plot_architecture_info(images_dir: str, model: tf.keras.Model) -> None:
-    layer_info = [(layer.name, layer.output_shape, layer.count_params()) for layer in model.layers]
+    layer_info = []
+    for layer in model.layers:
+        try:
+            output_shape = layer.output_shape
+        except AttributeError:
+            output_shape = getattr(layer, 'batch_input_shape', 'unknown')
+        layer_info.append((layer.name, output_shape, layer.count_params()))
     fig, ax = plt.subplots(figsize=(10, 12))
     ax.axis('off')
 
@@ -66,8 +88,45 @@ def _plot_architecture_info(images_dir: str, model: tf.keras.Model) -> None:
     plt.close()
 
 
+def _plot_tdnn_structure(images_dir: str, model: tf.keras.Model) -> None:
+    """Plot a model architecture diagram to the images directory."""
+    os.makedirs(images_dir, exist_ok=True)
+    file_path = os.path.join(images_dir, 'tdnn_structure.png')
+
+    # Ensure Graphviz executable is in PATH for plot_model
+    graphviz_bin = '/opt/homebrew/bin'
+    if graphviz_bin not in os.environ.get('PATH', ''):
+        os.environ['PATH'] = graphviz_bin + os.pathsep + os.environ.get('PATH', '')
+
+    # Prefer graph picture if available (via graphviz). If unavailable, create a text summary.
+    try:
+        from tensorflow.keras.utils import plot_model
+        plot_model(model, to_file=file_path, show_shapes=True, show_layer_names=True, dpi=120)
+        print(f'Saved CNN model plot to {file_path}')
+        return
+    except Exception as exc:
+        print(f'plot_model unavailable or failed: {exc}. Using fallback text plot.')
+
+    # Fallback to text summary. Produces an image even when graphviz not installed.
+    layer_info = [(layer.name, layer.output_shape, layer.count_params()) for layer in model.layers]
+    fig, ax = plt.subplots(figsize=(10, 12))
+    ax.axis('off')
+
+    title = 'CNN structure (fallback summary)'
+    lines = [f'{name}: output={shape}, params={params:,}' for name, shape, params in layer_info]
+    full_text = title + '\n\n' + '\n'.join(lines)
+
+    ax.text(0.01, 0.99, full_text, fontsize=8, va='top', family='monospace')
+    plt.savefig(file_path, bbox_inches='tight')
+    plt.close()
+    print(f'Saved CNN text summary to {file_path}')
+
+
 def _build_subset_noise_plots(master_df: pd.DataFrame, images_dir: str) -> None:
     subset_keys = ['train-clean-100', 'train-clean-360', 'train-other-500']
+    subset_noise_dir = os.path.join(images_dir, 'subset_noise')
+    os.makedirs(subset_noise_dir, exist_ok=True)
+
     for subset in subset_keys:
         subset_samples = master_df[master_df['file_path'].str.contains(os.path.join(DATA_ROOT, subset))]
         if subset_samples.empty:
@@ -83,7 +142,7 @@ def _build_subset_noise_plots(master_df: pd.DataFrame, images_dir: str) -> None:
         fig, ax = plt.subplots(2, 1, figsize=(10, 6))
         t_axis = np.linspace(0, WINDOW_DURATION_SECONDS, len(y))
         ax[0].plot(t_axis, y, color='tab:blue')
-        ax[0].set_title(f'{subset} waveform (first 0.5s)')
+        ax[0].set_title(f'{subset} waveform (first {WINDOW_DURATION_SECONDS}s)')
         ax[0].set_xlabel('Time (s)')
         ax[0].set_ylabel('Amplitude')
 
@@ -95,12 +154,16 @@ def _build_subset_noise_plots(master_df: pd.DataFrame, images_dir: str) -> None:
         fig.colorbar(img, ax=ax[1], format='%+2.0f dB')
 
         plt.tight_layout()
-        filename = os.path.join(images_dir, f'{subset}_noise_waveform_spectrogram.png')
+        filename = os.path.join(subset_noise_dir, f'{subset}_noise_waveform_spectrogram.png')
         plt.savefig(filename)
         plt.close()
 
 
 def main() -> int:
+    # deterministic seeds for debug/repeatable behavior
+    np.random.seed(42)
+    tf.random.set_seed(42)
+
     # 1. Ensure dataset is present (download/extract if necessary)
     print("Checking for LibriSpeech train-clean-100 dataset...")
     try:
@@ -117,72 +180,90 @@ def main() -> int:
         print(f"Error while building master dataframe: {exc}")
         return 1
 
-    # 2a. Generate speaker subset summary image (100/360/500 + combined)
-    subset_speaker_counts = {}
-    for subset in ['train-clean-100', 'train-clean-360', 'train-other-500']:
-        subset_df = master_df[master_df['file_path'].str.contains(subset, na=False)]
-        subset_speaker_counts[subset] = subset_df['ID'].nunique()
-    subset_speaker_counts['combined'] = master_df['ID'].nunique()
-
     output_dir = os.path.join(os.path.dirname(__file__), OUTPUT_DIR)
     images_dir = os.path.join(os.path.dirname(__file__), OUTPUT_IMAGES_DIR)
     models_dir = os.path.join(os.path.dirname(__file__), OUTPUT_MODELS_DIR)
+    corpus_dir = os.path.join(os.path.dirname(__file__), OUTPUT_CORPUS_DIR)
+
+    results_dir = os.path.join(os.path.dirname(__file__), OUTPUT_RESULTS_DIR)
+    saved_tuning_path = os.path.join(results_dir, "hyperparameter_tuning_results.json")
+    use_saved_tuned_config = None
+
+    # Ensure results_dir exists so we can check for saved tuning file
+    os.makedirs(results_dir, exist_ok=True)
+
+    if os.path.exists(saved_tuning_path):
+        while True:
+            answer = input(
+                "Saved tuned parameters found in output/results. Use them? (Y/N): "
+            ).strip().upper()
+            if answer in {"Y", "N"}:
+                break
+            print("Please answer Y or N.")
+
+        if answer == "Y":
+            try:
+                with open(saved_tuning_path, "r") as f:
+                    saved = json.load(f)
+                    use_saved_tuned_config = saved.get("best_config")
+                    if not use_saved_tuned_config:
+                        print("No best_config found in saved tuning file; retuning.")
+                        use_saved_tuned_config = None
+            except Exception as exc:
+                print(f"Could not load saved tuning config: {exc}. Retuning.")
+                use_saved_tuned_config = None
+    else:
+        answer = None
+        print("No saved tuning file found: auto-running hyperparameter tuning.")
+        use_saved_tuned_config = None
+
+    # Decide whether to wipe output files based on tuning prompt response.
+    temp_tuning = None
+    perform_hyperparam_tuning = HYPERPARAM_TUNING
+
+    if os.path.exists(saved_tuning_path) and answer == "Y":
+        print("Using saved tuning: preserving output directory contents (no wipe).")
+        perform_hyperparam_tuning = False
+        # Keep the current config file and outputs as-is.
+        use_saved_tuned_config = use_saved_tuned_config or None
+    elif os.path.exists(saved_tuning_path) and answer == "N":
+        print("User chose N: wiping entire output directory and forcing new tuning.")
+        # Delete all outputs and old tuning file so we retrain from scratch.
+        shutil.rmtree(output_dir, ignore_errors=True)
+        if os.path.exists(saved_tuning_path):
+            try:
+                os.remove(saved_tuning_path)
+            except OSError:
+                pass
+        use_saved_tuned_config = None
+        perform_hyperparam_tuning = True
+    else:
+        # No saved tuning file: follow CLEAN_OUTPUT behavior.
+        if CLEAN_OUTPUT and os.path.exists(output_dir):
+            print("CLEAN_OUTPUT enabled: wiping entire output directory.")
+            shutil.rmtree(output_dir, ignore_errors=True)
+        use_saved_tuned_config = None
+
+    # Re-create directory tree
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(images_dir, exist_ok=True)
     os.makedirs(models_dir, exist_ok=True)
+    os.makedirs(corpus_dir, exist_ok=True)
+    os.makedirs(results_dir, exist_ok=True)
 
-    # calculate storage usage for subsets
-    storage_usage = {}
-    for subset in ['train-clean-100', 'train-clean-360', 'train-other-500']:
-        subset_dir = os.path.join(DATA_ROOT, subset)
-        total_size = 0
-        for root, _, files in os.walk(subset_dir):
-            for f in files:
-                if f.endswith('.flac') or f.endswith('.txt'):
-                    try:
-                        total_size += os.path.getsize(os.path.join(root, f))
-                    except OSError:
-                        pass
-        storage_usage[subset] = total_size
+    # If hyperparameter JSON was backed up and we preserved it, restore it.
+    if temp_tuning is not None:
+        tuning_file = os.path.join(results_dir, "hyperparameter_tuning_results.json")
+        with open(tuning_file, "wb") as f:
+            f.write(temp_tuning)
 
-    fig, ax = plt.subplots(figsize=(8, 5))
-    keys = list(subset_speaker_counts.keys())
-    values = [subset_speaker_counts[k] for k in keys]
-    ax.bar(keys, values, color=['#005494', '#02a8f3', '#f0a500', '#00876c'])
-    ax.set_xlabel('LibriSpeech subset')
-    ax.set_ylabel('Unique speaker IDs')
-    ax.set_title('Subset speaker ID distribution: 100 / 360 / 500 / combined')
-    ax.grid(axis='y', linestyle='--', alpha=0.4)
+    # subset speaker summary is now generated after train/test split,
+    # so it reflects actual selected training speakers by target config.
 
-    # add textual summary on plot for storage use
-    text_lines = []
-    for subset in ['train-clean-100', 'train-clean-360', 'train-other-500']:
-        size_mb = storage_usage.get(subset, 0) / (1024**2)
-        text_lines.append(f"{subset}: {subset_speaker_counts[subset]} speakers, {size_mb:.1f} MB")
-    combined_size = sum(storage_usage.values()) / (1024**2)
-    text_lines.append(f"combined: {subset_speaker_counts['combined']} speakers, {combined_size:.1f} MB total")
-    constraints = '\n'.join(text_lines)
 
-    ax.text(0.02, 0.95, constraints, transform=ax.transAxes, fontsize=8,
-            verticalalignment='top', bbox=dict(facecolor='white', alpha=0.6))
-    subset_plot_path = os.path.join(images_dir, 'subset_speaker_distribution.png')
-    plt.tight_layout()
-    plt.savefig(subset_plot_path)
-    plt.close()
+    # Subset summary text file output removed by request
 
-    # markdown-style description file for differences
-    subset_desc_path = os.path.join(output_dir, 'subset_speaker_summary.txt')
-    with open(subset_desc_path, 'w') as f:
-        f.write('Subset speaker distribution summary\n')
-        f.write('train-clean-100: high quality, small speakers, clean conditions.\n')
-        f.write('train-clean-360: 3.6x bigger, still clean, more speakers.\n')
-        f.write('train-other-500: bigger noisy training set, best for robustness.\n')
-        f.write('\n')
-        f.write('Counts:\n')
-        for key, val in subset_speaker_counts.items():
-            f.write(f'- {key}: {val} unique speakers\n')
-
-    summarize_corpus(master_df, output_dir=output_dir, n_preview=30)
+    summarize_corpus(master_df, output_dir=corpus_dir, n_preview=30)
 
     # Plot histogram for samples-per-speaker
     speaker_counts = master_df[master_df['ID'] != UNKNOWN_LABEL]['ID'].value_counts()
@@ -197,47 +278,8 @@ def main() -> int:
     plt.close()
     print(f"Saved histogram to {hist_path}")
 
-    # Compare background noise characteristics (silence, white-noise, speech)
-    try:
-        noise_silence = np.zeros(WINDOW_LENGTH, dtype='float32')
-        noise_white = np.random.normal(scale=0.03, size=WINDOW_LENGTH).astype('float32')
-        speech_sample_path = master_df[master_df['ID'] != UNKNOWN_LABEL]['file_path'].sample(n=1, random_state=42).iloc[0]
-        speech_wave, _ = librosa.load(speech_sample_path, sr=SAMPLE_RATE)
-        if len(speech_wave) < WINDOW_LENGTH:
-            speech_wave = np.pad(speech_wave, (0, WINDOW_LENGTH - len(speech_wave)))
-        else:
-            speech_wave = speech_wave[:WINDOW_LENGTH]
-
-        plt.figure(figsize=(10, 6))
-        time_axis = np.arange(WINDOW_LENGTH) / SAMPLE_RATE
-        plt.plot(time_axis, noise_silence, label='Silence', alpha=0.7)
-        plt.plot(time_axis, noise_white, label='White noise', alpha=0.6)
-        plt.plot(time_axis, speech_wave, label='Speech sample', alpha=0.8)
-        plt.xlabel('Time (s)')
-        plt.ylabel('Amplitude')
-        plt.title('Background sound comparison: silence / white noise / speech')
-        plt.legend()
-        plt.grid(True, linestyle='--', alpha=0.4)
-        plt.legend(loc='upper right')
-        plt.grid(True, alpha=0.2)
-
-        compare_path = os.path.join(images_dir, 'background_noise_comparison.png')
-        plt.tight_layout()
-        plt.savefig(compare_path)
-        plt.close()
-        print(f"Saved background noise comparison plot to {compare_path}")
-
-        # Also save a small description text file
-        desc_noise_file = os.path.join(output_dir, 'background_noise_comparison.txt')
-        with open(desc_noise_file, 'w') as f:
-            f.write('Comparison of noise types (silence, white noise, speech):\n')
-            f.write('- Silence: zero signal, no energy.\n')
-            f.write('- White noise: broad-spectrum audible energy, random fluctuations.\n')
-            f.write('- Speech: structured waveform with harmonics and formants.\n')
-            f.write('Speech has high autocorrelation and periodic peaks, white noise is flat, silence is near-zero.\n')
-        print(f"Saved noise description to {desc_noise_file}")
-    except Exception as exc:
-        print(f"Could not create background noise comparison plot: {exc}")
+    # Background noise comparison removed per request (not needed).
+    pass
 
     # Build subset-specific noise/waveform/spectrogram figures (100/360/500)
     try:
@@ -246,6 +288,7 @@ def main() -> int:
         print(f"Could not create subset noise plots: {exc}")
 
     # 3. Stratified split by speaker ID
+
     try:
         train_df, test_df, label_encoder = train_test_split_speakers(master_df)
     except Exception as exc:
@@ -259,52 +302,142 @@ def main() -> int:
         "| Test speakers:", test_df["ID"].nunique(),
     )
 
-    num_classes = len(label_encoder.classes_)
-    print(f"Number of speaker classes: {num_classes}")
+    
 
-    # 4. Build model and embedding model (single 0.5s architecture)
+    num_classes = len(label_encoder.classes_)
+    print(f"Number of speaker classes: {num_classes} (used for dataset class coverage analysis)")
+
+    # 2a. Generate speaker subset summary using selected training speakers
+    subset_speaker_counts = {}
+    for subset in ['train-clean-100', 'train-clean-360', 'train-other-500']:
+        subset_speaker_counts[subset] = train_df[train_df['file_path'].str.contains(subset, na=False)]['ID'].nunique()
+    subset_speaker_counts['combined'] = train_df[train_df['ID'] != UNKNOWN_LABEL]['ID'].nunique()
+
+    subset_summary_path = os.path.join(corpus_dir, 'subset_speaker_summary.txt')
+    with open(subset_summary_path, 'w') as f:
+        f.write('Subset speaker distribution summary (post-target filtering)\n')
+        for key, val in subset_speaker_counts.items():
+            f.write(f'{key}: {val} unique speakers\n')
+    print(f'Saved subset speaker summary to {subset_summary_path}')
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    keys = list(subset_speaker_counts.keys())
+    values = [subset_speaker_counts[k] for k in keys]
+    ax.bar(keys, values, color=['#005494', '#02a8f3', '#f0a500', '#00876c'])
+    ax.set_xlabel('LibriSpeech subset')
+    ax.set_ylabel('Unique speaker IDs')
+    ax.set_title('Selected subset speaker ID distribution: 100 / 360 / 500 / combined')
+    ax.grid(axis='y', linestyle='--', alpha=0.4)
+
+    text_lines = []
+    for subset in ['train-clean-100', 'train-clean-360', 'train-other-500']:
+        text_lines.append(f"{subset}: {subset_speaker_counts[subset]} speakers")
+    text_lines.append(f"combined: {subset_speaker_counts['combined']} speakers")
+    constraints = '\n'.join(text_lines)
+
+    ax.text(0.02, 0.95, constraints, transform=ax.transAxes, fontsize=8,
+            verticalalignment='top', bbox=dict(facecolor='white', alpha=0.6))
+    subset_plot_path = os.path.join(images_dir, 'subset_speaker_distribution.png')
+    plt.tight_layout()
+    plt.savefig(subset_plot_path)
+    plt.close()
+    print(f'Saved subset speaker distribution to {subset_plot_path}')
+
+    # 4. Build model and embedding model (TDNN architecture)
     print(f"Building {WINDOW_DURATION_SECONDS}s speaker identification model...")
-    model = build_classification_model(num_classes=num_classes)
-    embedding_model = build_embedding_model(model)
-    model.summary()
 
     # 5. Create datasets and train model
-    print(f"Creating training and validation datasets ({WINDOW_DURATION_SECONDS}s windows)...")
-    train_ds, val_ds = create_datasets(train_df, test_df)
+    effective_batch_size = BATCH_SIZE
+    print(f"Creating training and validation datasets ({WINDOW_DURATION_SECONDS}s windows, batch_size={effective_batch_size})...")
+    train_ds, val_ds = create_datasets(train_df, test_df, batch_size=effective_batch_size)
 
+    # Embedding training path only
+    if perform_hyperparam_tuning:
+        if use_saved_tuned_config is not None:
+            print(f"Using saved tuned parameters from {saved_tuning_path}: {use_saved_tuned_config}")
+            embedding_model = build_embedding_model(
+                num_classes=num_classes,
+                dense_units=use_saved_tuned_config.get("dense_units", 96),
+                dropout_rate=use_saved_tuned_config.get("dropout_rate", 0.3),
+                embedding_dim=use_saved_tuned_config.get("embedding_dim", 64),
+                learning_rate=use_saved_tuned_config.get("learning_rate", 0.0008),
+            )
+            best_config = use_saved_tuned_config
+        else:
+            embedding_model, best_config = hyperparameter_search(
+                train_ds=train_ds,
+                val_ds=val_ds,
+                train_size=len(train_df),
+                val_size=len(test_df),
+                num_classes=num_classes,
+                results_dir=OUTPUT_RESULTS_DIR,
+            )
+            print(f"Using tuned hyperparams: {best_config}")
+    else:
+        # Build embedding model directly.
+        embedding_model = build_embedding_model(num_classes=num_classes)
+
+    embedding_model.summary()
+
+    effective_epochs = EPOCHS  # use the configured normal epoch count
     print(
-        f"Starting training: epochs={EPOCHS}, batch_size={BATCH_SIZE}, "
+        f"Starting training: epochs={effective_epochs}, batch_size={effective_batch_size}, "
         f"window_length={WINDOW_LENGTH} samples ({WINDOW_DURATION_SECONDS}s at 16kHz)"
     )
 
-    # 6. Ensure output folder exists before writing artifacts
-    output_dir = os.path.join(os.path.dirname(__file__), OUTPUT_DIR)
-    os.makedirs(output_dir, exist_ok=True)
-
-    history = train_model(
-        model,
+    # 6. Output folder already exists, no need to recreate it.
+    # skip intermediate checkpoint file to keep model folder minimal
+    history = train_embedding_model(
+        embedding_model,
         train_ds,
         val_ds,
         train_size=len(train_df),
         val_size=len(test_df),
-        epochs=EPOCHS,
+        epochs=effective_epochs,
+        debug_mode=DEBUG_MODE,
+        checkpoint_path=None,
+        train_df=train_df,
+        test_df=test_df,
+        profile_speakers=NUM_PROFILE_SPEAKERS,
+        segments_per_speaker=SEGMENTS_PER_PROFILE,
     )
 
+    # remove existing old checkpoint if found (cleanup from previous runs)
+    old_checkpoint = os.path.join(models_dir, 'best_speaker_id_model.keras')
+    if os.path.exists(old_checkpoint):
+        try:
+            os.remove(old_checkpoint)
+            print(f"Removed deprecated checkpoint file {old_checkpoint}")
+        except OSError:
+            pass
+
     # Save training history for later analysis
-    history_path = os.path.join(output_dir, "training_history.json")
+    history_path = os.path.join(results_dir, "training_history.json")
     with open(history_path, "w") as f:
         json.dump(history.history, f, indent=2)
     print(f"Saved training history to {history_path}")
 
-    final_acc = history.history.get("val_accuracy", history.history.get("accuracy", []))
-    if final_acc:
-        print(f"Finished training. Last recorded accuracy: {final_acc[-1]:.4f}")
+    # also save CSV training history for easy analysis
+    history_csv_path = os.path.join(results_dir, "training_history.csv")
+    history_df = pd.DataFrame(history.history)
+    history_df.to_csv(history_csv_path, index=False)
+    print(f"Saved training history CSV to {history_csv_path}")
+
+    if OPEN_SET_MODE:
+        final_acc = history.history.get("accuracy", [])
+        if final_acc:
+            print(f"Finished training. Last recorded training accuracy: {final_acc[-1]:.4f}")
+    else:
+        final_acc = history.history.get("val_accuracy", history.history.get("accuracy", []))
+        if final_acc:
+            print(f"Finished training. Last recorded accuracy: {final_acc[-1]:.4f}")
 
     # Save training loss/accuracy plots
     try:
         plt.figure(figsize=(10, 5))
         plt.plot(history.history.get('loss', []), label='train_loss')
-        plt.plot(history.history.get('val_loss', []), label='val_loss')
+        if not OPEN_SET_MODE:
+            plt.plot(history.history.get('val_loss', []), label='val_loss')
         plt.xlabel('Epoch')
         plt.ylabel('Loss')
         plt.legend()
@@ -315,7 +448,8 @@ def main() -> int:
 
         plt.figure(figsize=(10, 5))
         plt.plot(history.history.get('accuracy', []), label='train_accuracy')
-        plt.plot(history.history.get('val_accuracy', []), label='val_accuracy')
+        if not OPEN_SET_MODE:
+            plt.plot(history.history.get('val_accuracy', []), label='val_accuracy')
         plt.xlabel('Epoch')
         plt.ylabel('Accuracy')
         plt.legend()
@@ -328,83 +462,123 @@ def main() -> int:
     except Exception as exc:
         print(f'Could not save training curve plots: {exc}')
 
-    # Recommendations: save model improvement notes for report
-    notes = [
-        'Run longer training (30-50 epochs) with ReduceLROnPlateau + EarlyStopping.',
-        'Use class weights or sampler to address speaker balance.',
-        'Add metric learning loss (triplet/arcface) for tight clusters.',
-        'Use additional augmentation for reverberation and environmental noise.',
-        'Consider larger, depthwise separable conv architecture with batch normalization.',
-    ]
-    notes_path = os.path.join(output_dir, 'model_improvements.txt')
-    with open(notes_path, 'w') as f:
-        f.write('Model improvement recommendations:\n')
-        for item in notes:
-            f.write(f'- {item}\n')
-    print(f'Saved model improvement notes to {notes_path}')
+    # 5a. Evaluation step (embedding-only path)
+    try:
+        print("Skipping per-class closed-set evaluation in embedding-only mode.")
+        # Open-set evaluation is performed later after profiles are generated.
+    except Exception as exc:
+        print(f"Embedding evaluation placeholder failed: {exc}")
+
+    # Recommendations: model improvement notes file removed by request
 
     # show architecture diagrams
     try:
-        _plot_cnn_structure(images_dir)
-        _plot_architecture_info(images_dir, model)
+        _plot_tdnn_structure(images_dir, embedding_model)
+        _plot_architecture_info(images_dir, embedding_model)
         print('Saved architecture diagrams.')
     except Exception as exc:
         print(f'Could not plot architecture diagrams: {exc}')
 
     # 6a. Embedding space scatter to visualize speaker separability
-    vis_speakers = train_df[train_df["ID"] != UNKNOWN_LABEL]["ID"].value_counts().nlargest(11).index.tolist()
-    vis_df = train_df[train_df["ID"].isin(vis_speakers)].sample(n=min(240, len(train_df[train_df["ID"].isin(vis_speakers)])), random_state=42)
-    unknown_df = train_df[train_df["ID"] == UNKNOWN_LABEL].sample(n=min(60, len(train_df[train_df["ID"] == UNKNOWN_LABEL])), random_state=42)
+    vis_speakers = train_df[train_df["ID"] != UNKNOWN_LABEL]["ID"].value_counts().nlargest(8).index.tolist()
+    vis_df = (
+        train_df[train_df["ID"].isin(vis_speakers)]
+        .groupby("ID")
+        .sample(n=min(20, train_df[train_df["ID"].isin(vis_speakers)].groupby('ID').size().min()), random_state=42)
+        .reset_index(drop=True)
+    )
+    unknown_df = train_df[train_df["ID"] == UNKNOWN_LABEL].sample(n=min(20, len(train_df[train_df["ID"] == UNKNOWN_LABEL])), random_state=42)
     vis_df = pd.concat([vis_df, unknown_df], ignore_index=True)
 
     audio_samples = []
     speaker_labels = []
     for _, row in vis_df.iterrows():
         if row["ID"] == UNKNOWN_LABEL:
-            audio_samples.append(generate_unknown_audio(WINDOW_LENGTH))
+            y = generate_unknown_audio(WINDOW_LENGTH)
             speaker_labels.append(UNKNOWN_LABEL)
-            continue
-
-        try:
-            y, _ = librosa.load(row["file_path"], sr=SAMPLE_RATE)
-            if len(y) < WINDOW_LENGTH:
-                y = np.pad(y, (0, WINDOW_LENGTH - len(y)))
-            else:
-                start = np.random.randint(0, max(1, len(y) - WINDOW_LENGTH + 1))
-                y = y[start : start + WINDOW_LENGTH]
-            audio_samples.append(y.astype("float32"))
-            speaker_labels.append(row["ID"])
-        except Exception:
-            continue
+        else:
+            try:
+                y, _ = librosa.load(row["file_path"], sr=SAMPLE_RATE)
+                if len(y) < WINDOW_LENGTH:
+                    y = np.pad(y, (0, WINDOW_LENGTH - len(y)))
+                else:
+                    start = np.random.randint(0, max(1, len(y) - WINDOW_LENGTH + 1))
+                    y = y[start : start + WINDOW_LENGTH]
+                speaker_labels.append(row["ID"])
+            except Exception:
+                continue
+        # Always convert to MFCCs for model input
+        from speakerid.mfcc_extraction import extract_mfcc_from_waveform
+        mfcc = extract_mfcc_from_waveform(y)
+        mfcc = np.expand_dims(mfcc, axis=-1)  # (time, n_mfcc, 1)
+        audio_samples.append(mfcc)
 
     if audio_samples:
         X_vis = np.stack(audio_samples)
         embeddings = embedding_model.predict(X_vis, batch_size=32)
-        tsne_coords = TSNE(n_components=2, init="pca", random_state=42, perplexity=30).fit_transform(embeddings)
+        if isinstance(embeddings, dict):
+            embeddings = embeddings.get('embedding', next(iter(embeddings.values())))
+
+        tsne_coords = TSNE(n_components=2, init="pca", random_state=42, perplexity=30, n_iter=2500, learning_rate='auto').fit_transform(embeddings)
 
         plt.figure(figsize=(8, 8))
         label_names = np.array(speaker_labels)
         unique_labels = np.unique(label_names)
         colors = plt.cm.get_cmap("tab20", len(unique_labels))
+
         for idx, lbl in enumerate(unique_labels):
             mask = label_names == lbl
-            plt.scatter(tsne_coords[mask, 0], tsne_coords[mask, 1], s=12, c=[colors(idx)], label=lbl, alpha=0.7)
-        plt.legend(markerscale=2, fontsize="small")
-        plt.title("Embedding t-SNE: speaker clusters with UNKNOWN/noise")
-        plt.xlabel("t-SNE dimension 1")
-        plt.ylabel("t-SNE dimension 2")
+            plt.scatter(
+                tsne_coords[mask, 0],
+                tsne_coords[mask, 1],
+                s=40,
+                c=[colors(idx)],
+                label=lbl,
+                alpha=0.75,
+            )
+
+        plt.legend(markerscale=1.5, fontsize='small')
+        plt.title('Embedding t-SNE: speaker clusters with UNKNOWN/noise')
+        plt.xlabel('t-SNE dimension 1')
+        plt.ylabel('t-SNE dimension 2')
         plt.grid(True, linestyle='--', alpha=0.4)
         plt.tight_layout()
-        tsne_path = os.path.join(images_dir, "embedding_tsne.png")
-        plt.savefig(tsne_path)
+        tsne_path = os.path.join(images_dir, 'embedding_tsne.png')
+        plt.savefig(tsne_path, dpi=150)
         plt.close()
         print(f"Saved embedding t-SNE scatter to {tsne_path}")
+
+        # Plot ROC curve for open-set evaluation (if available)
+        from speakerid.demo import run_open_set_evaluation
+        # You may need to pass test_df and voice_profiles here, adjust as needed
+        # Example: report = run_open_set_evaluation(embedding_model, voice_profiles, test_df)
+        # If report contains 'roc_auc' and 'eer', plot ROC
+        # (This is a placeholder, adapt to your actual open-set eval usage)
+        # if report.get('roc_auc') is not None and 'fpr' in report and 'tpr' in report:
+        #     plt.figure()
+        #     plt.plot(report['fpr'], report['tpr'], label=f"ROC curve (AUC = {report['roc_auc']:.2f})")
+        #     plt.plot([0, 1], [0, 1], 'k--', label='Chance')
+        #     plt.xlabel('False Positive Rate')
+        #     plt.ylabel('True Positive Rate')
+        #     plt.title('Open-set ROC Curve')
+        #     plt.legend(loc='lower right')
+        #     roc_path = os.path.join(images_dir, 'open_set_roc_curve.png')
+        #     plt.savefig(roc_path, dpi=150)
+        #     plt.close()
+        #     print(f"Saved open-set ROC curve to {roc_path}")
 
     keras_path = os.path.join(models_dir, "speaker_id_embedding_model.keras")
     embedding_model.save(keras_path)
     print(f"Saved Keras embedding model to {keras_path}")
 
     # 7. Export the embedding model to TFLite for deployment
+    # Print and assert input shape before export
+    expected_shape = (None, ) + embedding_model.input_shape[1:]
+    print(f"Exporting model with input shape: {embedding_model.input_shape}")
+    assert embedding_model.input_shape[1:] == (MFCC_TIME_STEPS, NUM_MFCC, 1), (
+        f"Model input shape is {embedding_model.input_shape}, expected (None, {MFCC_TIME_STEPS}, {NUM_MFCC}, 1). "
+        "Check that you are not passing waveform data to the model before export."
+    )
     print("Converting embedding model to TFLite format...")
     converter = tf.lite.TFLiteConverter.from_keras_model(embedding_model)
     converter.target_spec.supported_ops = [
@@ -412,6 +586,10 @@ def main() -> int:
         tf.lite.OpsSet.SELECT_TF_OPS,
     ]
     converter.experimental_enable_resource_variables = True
+    converter.optimizations = [tf.lite.Optimize.DEFAULT]
+
+    # try float16 quantization for mobile efficiency (best for resource-constrained apps)
+    converter.target_spec.supported_types = [tf.float16]
 
     tflite_model = converter.convert()
 
@@ -419,6 +597,7 @@ def main() -> int:
     with open(tflite_path, "wb") as f:
         f.write(tflite_model)
     print(f"Saved TFLite embedding model to {tflite_path}")
+
 
     # 8. Generate tuned voice profiles using the trained embedding model
     print(
@@ -439,10 +618,27 @@ def main() -> int:
         f"Running stitched-stream demo with {NUM_DEMO_SEGMENTS} segments "
         f"({WINDOW_DURATION_SECONDS}s each)..."
     )
+    cosine_threshold = COSINE_MIN_CONFIDENCE
+    if OPEN_SET_MODE:
+        open_set_report = run_open_set_evaluation(embedding_model, profiles, test_df, known_df=train_df)
+        print("Open-set evaluation:")
+        print(f"  samples evaluated: {open_set_report['samples_evaluated']}")
+        print(f"  open-set accuracy: {open_set_report['open_set_accuracy']:.4f}")
+        print(f"  known (seen speaker) recall: {open_set_report['known_recall']:.4f}")
+        print(f"  unknown (unseen speaker) recall: {open_set_report['unknown_recall']:.4f}")
+        print(f"  cosine threshold: {open_set_report['threshold']:.2f}")
+
+        if open_set_report.get('eer_threshold') is not None:
+            cosine_threshold = float(open_set_report['eer_threshold'])
+            print(f"  using EER threshold for demo: {cosine_threshold:.4f}")
+    else:
+        print("Closed-set mode: skipping open-set evaluation, using classic val accuracy instead")
+
     accuracy = run_demo(
         embedding_model,
         profiles,
         train_df,
+        cosine_threshold=cosine_threshold,
     )
 
     print(f"Overall demo accuracy: {accuracy:.2f}%")
@@ -456,7 +652,7 @@ def main() -> int:
         print(f"Live demo failed: {exc}")
 
     # 11. Write a model description / requirements file
-    desc_path = os.path.join(output_dir, "model_requirements.txt")
+    desc_path = os.path.join(models_dir, "model_requirements.txt")
     with open(desc_path, "w") as f:
         f.write(
             f"Speaker Embedding Model ({WINDOW_DURATION_SECONDS}s) Requirements\n"
@@ -466,7 +662,7 @@ def main() -> int:
             f"Window length (samples): {WINDOW_LENGTH}\n"
             "Input tensor shape: (1, WINDOW_LENGTH) float32 (mono PCM)\n"
             "Internal features: MFCCs computed via tf.signal (frame_length=512, frame_step=256, num_mfcc=64)\n"
-            "Embedding dimension: 128 (dense layer 'embedding')\n"
+            "Embedding dimension: 64 (dense layer 'embedding')\n"
             f"Training batch size: {BATCH_SIZE}\n"
             f"Training epochs: {EPOCHS}\n"
             f"Voice profile speakers: {NUM_PROFILE_SPEAKERS}\n"

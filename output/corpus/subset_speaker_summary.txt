@@ -1,0 +1,5 @@
+Subset speaker distribution summary (post-target filtering)
+train-clean-100: 163 unique speakers
+train-clean-360: 123 unique speakers
+train-other-500: 42 unique speakers
+combined: 328 unique speakers

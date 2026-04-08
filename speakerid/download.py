@@ -11,7 +11,6 @@ import urllib.request
 
 from .config import (
     DATA_ROOT,
-    LIBRISPEECH_ARCHIVE,
     LIBRISPEECH_SUBSETS,
     LIBRISPEECH_URLS,
     SPEAKERS_META,

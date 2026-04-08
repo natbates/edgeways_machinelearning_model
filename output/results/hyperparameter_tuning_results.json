@@ -1,0 +1,58 @@
+{
+  "best_config": {
+    "dense_units": 128,
+    "dropout_rate": 0.3,
+    "learning_rate": 0.0007
+  },
+  "best_val_loss": 13.010117530822754,
+  "trials": [
+    {
+      "trial": 1,
+      "config": {
+        "dense_units": 64,
+        "dropout_rate": 0.2,
+        "learning_rate": 0.0009
+      },
+      "val_loss": 13.23596477508545,
+      "train_loss": 2.87778377532959,
+      "val_accuracy": 0.0,
+      "train_accuracy": 0.0
+    },
+    {
+      "trial": 2,
+      "config": {
+        "dense_units": 96,
+        "dropout_rate": 0.3,
+        "learning_rate": 0.0008
+      },
+      "val_loss": 13.272685050964355,
+      "train_loss": 2.928452253341675,
+      "val_accuracy": 0.0,
+      "train_accuracy": 0.0
+    },
+    {
+      "trial": 3,
+      "config": {
+        "dense_units": 128,
+        "dropout_rate": 0.3,
+        "learning_rate": 0.0007
+      },
+      "val_loss": 13.010117530822754,
+      "train_loss": 2.79360294342041,
+      "val_accuracy": 0.0,
+      "train_accuracy": 0.0
+    },
+    {
+      "trial": 4,
+      "config": {
+        "dense_units": 96,
+        "dropout_rate": 0.4,
+        "learning_rate": 0.0006
+      },
+      "val_loss": 13.265223503112793,
+      "train_loss": 3.1695990562438965,
+      "val_accuracy": 0.0,
+      "train_accuracy": 0.0
+    }
+  ]
+}

@@ -20,7 +20,6 @@ from speakerid.download import ensure_librispeech_available
 from speakerid.profiles import generate_voice_profiles
 from speakerid.demo import run_demo
 from speakerid.live_demo import run_live_demo
-from speakerid.model import MFCCLayer
 from speakerid.config import OUTPUT_DIR
 
 
@@ -41,11 +40,8 @@ def main() -> int:
 
     print(f"Using Keras embedding model at {keras_path}")
 
-    # 2. Load model with custom MFCCLayer
-    embedding_model = tf.keras.models.load_model(
-        keras_path,
-        custom_objects={"MFCCLayer": MFCCLayer},
-    )
+    # 2. Load MFCC embedding model (no waveform model path)
+    embedding_model = tf.keras.models.load_model(keras_path)
 
     # 3. Ensure dataset is present
     print("Checking for LibriSpeech train-clean-100 dataset...")

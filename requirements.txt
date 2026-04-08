@@ -4,4 +4,8 @@ librosa
 tensorflow
 scikit-learn
 matplotlib
-sounddevice
+pydot
+graphviz
+pyside6
+pyaudio
+soundfile

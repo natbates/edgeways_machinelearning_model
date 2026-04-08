@@ -1,5 +1,0 @@
-Comparison of noise types (silence, white noise, speech):
-- Silence: zero signal, no energy.
-- White noise: broad-spectrum audible energy, random fluctuations.
-- Speech: structured waveform with harmonics and formants.
-Speech has high autocorrelation and periodic peaks, white noise is flat, silence is near-zero.
