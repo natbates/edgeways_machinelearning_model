@@ -5,8 +5,8 @@ import sounddevice as sd
 
 from .mfcc_extraction import extract_mfcc_from_waveform
 from .model import extract_model_embedding
-from .config import WINDOW_LENGTH, SAMPLE_RATE, NUM_DEMO_SEGMENTS, COSINE_MIN_CONFIDENCE, UNKNOWN_LABEL
-from .demo import generate_stitched_audio, cosine_similarity, normalize_embedding, is_voice, cohort_normalize_scores, smooth_prediction
+from .config import WINDOW_LENGTH, SAMPLE_RATE, NUM_DEMO_SEGMENTS, COSINE_MIN_CONFIDENCE, COSINE_MARGIN, UNKNOWN_LABEL
+from .demo import generate_stitched_audio, cosine_similarity, normalize_embedding, is_voice, smooth_prediction
 
 
 def run_live_demo(
@@ -69,12 +69,15 @@ def run_live_demo(
             for profile_vec in voice_profiles.values():
                 score_list.append(cosine_similarity(emb, profile_vec))
 
-            norm_scores = cohort_normalize_scores(score_list)
-            best_idx = int(np.argmax(norm_scores))
+            sorted_idx = np.argsort(score_list)[::-1]
+            best_idx = int(sorted_idx[0])
             best_score = float(score_list[best_idx])
             best_speaker = speaker_list[best_idx]
+            second_best_score = float(score_list[sorted_idx[1]]) if len(score_list) > 1 else -1.0
+            score_gap = best_score - second_best_score
+
             predicted = best_speaker
-            if best_score < COSINE_MIN_CONFIDENCE:
+            if best_score < COSINE_MIN_CONFIDENCE or score_gap < COSINE_MARGIN:
                 predicted = UNKNOWN_LABEL
 
         last_predictions.append(predicted)
@@ -83,7 +86,7 @@ def run_live_demo(
             last_predictions.pop(0)
             last_scores.pop(0)
 
-        smoothed_predicted = smooth_prediction(last_predictions, last_scores, COSINE_MIN_CONFIDENCE)
+        smoothed_predicted = smooth_prediction(last_predictions, last_scores, max(COSINE_MIN_CONFIDENCE, best_score - COSINE_MARGIN))
 
         actual = ground_truth[i] if i < len(ground_truth) else "?"
         is_correct = smoothed_predicted == actual

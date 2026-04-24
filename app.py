@@ -19,8 +19,16 @@ try:
 except ImportError as exc:
     raise ImportError('Please install librosa (`pip install librosa`)') from exc
 
-from speakerid.config import DATA_ROOT, LIBRISPEECH_SUBSETS, SAMPLE_RATE, WINDOW_LENGTH, COSINE_MIN_CONFIDENCE, UNKNOWN_LABEL, OUTPUT_MODELS_DIR
-from speakerid.mfcc_extraction import extract_mfcc_from_waveform
+from speakerid.config import (
+    DATA_ROOT,
+    LIBRISPEECH_SUBSETS,
+    SAMPLE_RATE,
+    WINDOW_LENGTH,
+    COSINE_MIN_CONFIDENCE,
+    UNKNOWN_LABEL,
+    OUTPUT_MODELS_DIR,
+)
+from speakerid.demo import is_voice, normalize_embedding, cohort_normalize_scores, smooth_prediction
 from speakerid.mfcc_extraction import extract_mfcc_from_waveform
 
 try:
@@ -74,6 +82,7 @@ class PySideSpeakerApp(QMainWindow):
         self.use_tflite = False
 
         self.profile_embeddings = {}  # name -> normalized vector
+        self.mic_sample = None
         self.selected_profile_speakers = []
         self.conversation_audio = None
         self.conversation_sr = None
@@ -238,14 +247,22 @@ class PySideSpeakerApp(QMainWindow):
             start = i * WINDOW_LENGTH
             end = start + WINDOW_LENGTH
             segment = y[start:end]
+            if len(segment) < WINDOW_LENGTH:
+                segment = np.pad(segment, (0, WINDOW_LENGTH - len(segment)))
+            if not is_voice(segment):
+                continue
+
             emb = self._embed_from_waveform(segment.astype('float32'))
-            segments.append(emb)
+            if emb is not None:
+                emb = normalize_embedding(emb)
+                segments.append(emb)
+
+        if not segments:
+            raise RuntimeError('No valid segment embeddings could be extracted from profile audio.')
 
         profile_vec = np.mean(np.stack(segments, axis=0), axis=0)
-        norm = np.linalg.norm(profile_vec)
-        if norm > 0:
-            profile_vec = profile_vec / norm
-        return profile_vec
+        profile_vec = normalize_embedding(profile_vec)
+        return profile_vec, np.stack(segments, axis=0)
 
     def on_load_profile_wav(self):
         if sf is None:
@@ -270,7 +287,9 @@ class PySideSpeakerApp(QMainWindow):
                 self.log(f'Loaded wav is too short ({len(y)/SAMPLE_RATE:.1f}s), needs 20s.')
                 return
 
-            profile_embedding = self._profile_from_audio(y[:20*WINDOW_LENGTH])
+            profile_embedding, _ = self._profile_from_audio(
+                y[:20*WINDOW_LENGTH]
+            )
             self.profile_embeddings[profile_name] = profile_embedding
             self.log(f"Loaded profile '{profile_name}' from WAV")
         except Exception as exc:
@@ -303,7 +322,7 @@ class PySideSpeakerApp(QMainWindow):
             pa.terminate()
 
             y = np.frombuffer(b''.join(data), dtype=np.int16).astype('float32') / 32768.0
-            profile_embedding = self._profile_from_audio(y)
+            profile_embedding, _ = self._profile_from_audio(y)
             self.profile_embeddings[profile_name] = profile_embedding
             self.log(f"Recorded profile '{profile_name}' from mic and built embedding")
         except Exception as exc:
@@ -355,18 +374,28 @@ class PySideSpeakerApp(QMainWindow):
             try:
                 data = stream.read(WINDOW_LENGTH, exception_on_overflow=False)
                 y = np.frombuffer(data, dtype=np.int16).astype('float32') / 32768.0
+
+                if not is_voice(y):
+                    self.log('[LIVE] silence/noise segment detected, skipping match')
+                    time.sleep(0.01)
+                    continue
+
                 emb = self._embed_from_waveform(y)
+                emb = normalize_embedding(emb)
 
-                scores = []
-                for name, profile_emb in self.profile_embeddings.items():
-                    cos = float(np.dot(emb, profile_emb) / (np.linalg.norm(emb) * np.linalg.norm(profile_emb) + 1e-12))
-                    scores.append((name, cos))
+                scores = [float(np.dot(emb, profile_emb) / (np.linalg.norm(emb) * np.linalg.norm(profile_emb) + 1e-12)) for profile_emb in self.profile_embeddings.values()]
+                if scores:
+                    norm_scores = cohort_normalize_scores(scores)
+                    best_idx = int(np.argmax(norm_scores))
+                    best_name = list(self.profile_embeddings.keys())[best_idx]
+                    best_score = float(scores[best_idx])
+                else:
+                    best_name = UNKNOWN_LABEL
+                    best_score = 0.0
 
-                scores.sort(key=lambda x: x[1], reverse=True)
-                top = scores[:3]
-                best_name, best_score = top[0]
                 prediction = best_name if best_score >= COSINE_MIN_CONFIDENCE else UNKNOWN_LABEL
                 status = '✅' if best_score >= COSINE_MIN_CONFIDENCE else '❌'
+                top = sorted(zip(self.profile_embeddings.keys(), scores), key=lambda x: x[1], reverse=True)[:3]
                 self.log(f"[LIVE] {prediction} {best_score:.3f} {status} | top3: {', '.join([f'{n}:{s:.3f}' for n,s in top])}")
 
                 time.sleep(0.01)
@@ -431,6 +460,9 @@ class PySideSpeakerApp(QMainWindow):
 
         self.log(f'Conversation test starting ({num_segments} segments).')
 
+        last_predictions = []
+        last_scores = []
+
         for i in range(num_segments):
             if not self.conversation_flag.is_set():
                 break
@@ -439,25 +471,42 @@ class PySideSpeakerApp(QMainWindow):
             if len(segment) < WINDOW_LENGTH:
                 segment = np.pad(segment, (0, WINDOW_LENGTH - len(segment)))
 
-            emb = self._embed_from_waveform(segment.astype('float32'))
             scores = []
-            for name, profile_emb in self.profile_embeddings.items():
-                cosine_score = float(np.dot(emb, profile_emb) / (np.linalg.norm(emb) * np.linalg.norm(profile_emb) + 1e-12))
-                scores.append((name, cosine_score))
+            if not is_voice(segment):
+                predicted = UNKNOWN_LABEL
+                best_score = 0.0
+            else:
+                emb = self._embed_from_waveform(segment.astype('float32'))
+                emb = normalize_embedding(emb)
 
-            scores.sort(key=lambda x: x[1], reverse=True)
-            top_name, top_score = scores[0]
-            predicted = top_name if top_score >= COSINE_MIN_CONFIDENCE else UNKNOWN_LABEL
+                scores = [float(np.dot(emb, profile_emb) / (np.linalg.norm(emb) * np.linalg.norm(profile_emb) + 1e-12)) for profile_emb in self.profile_embeddings.values()]
+                norm_scores = cohort_normalize_scores(scores)
+                best_idx = int(np.argmax(norm_scores))
+                top_name = list(self.profile_embeddings.keys())[best_idx]
+                best_score = float(scores[best_idx])
+                predicted = top_name if best_score >= COSINE_MIN_CONFIDENCE else UNKNOWN_LABEL
+
+            last_predictions.append(predicted)
+            last_scores.append(best_score)
+            if len(last_predictions) > 4:
+                last_predictions.pop(0)
+                last_scores.pop(0)
+
+            smoothed_predicted = smooth_prediction(last_predictions, last_scores, COSINE_MIN_CONFIDENCE)
+            final_predicted = smoothed_predicted
 
             actual = self.conversation_ground_truth[i] if i < len(self.conversation_ground_truth) else None
             if actual is None:
-                correct = (predicted == UNKNOWN_LABEL)
+                correct = (final_predicted == UNKNOWN_LABEL)
             elif actual in self.profile_embeddings:
-                correct = (predicted == actual)
+                correct = (final_predicted == actual)
             else:
-                correct = (predicted == UNKNOWN_LABEL)
+                correct = (final_predicted == UNKNOWN_LABEL)
 
-            self.log(f'[CONVO] seg {i+1}/{num_segments} predicted={predicted} actual={actual} correct={correct} score={top_score:.4f} top={scores[:3]}')
+            top_scores = []
+            if self.profile_embeddings:
+                top_scores = sorted(zip(self.profile_embeddings.keys(), scores), key=lambda x: x[1], reverse=True)[:3]
+            self.log(f'[CONVO] seg {i+1}/{num_segments} predicted={final_predicted} actual={actual} correct={correct} score={best_score:.4f} top={top_scores}')
 
             try:
                 self._play_audio_segment(segment)
@@ -561,11 +610,8 @@ class PySideSpeakerApp(QMainWindow):
             prof_a = self._build_profile_audio(speaker_a)
             prof_b = self._build_profile_audio(speaker_b)
 
-            emb_a = self._embed_from_waveform(prof_a)
-            emb_b = self._embed_from_waveform(prof_b)
-
-            emb_a /= (np.linalg.norm(emb_a) + 1e-12)
-            emb_b /= (np.linalg.norm(emb_b) + 1e-12)
+            emb_a, segments_a = self._profile_from_audio(prof_a)
+            emb_b, segments_b = self._profile_from_audio(prof_b)
 
             self.profile_embeddings[speaker_a] = emb_a
             self.profile_embeddings[speaker_b] = emb_b
@@ -697,6 +743,10 @@ class PySideSpeakerApp(QMainWindow):
             self.tflite_interpreter.set_tensor(input_details['index'], mfcc_input.astype(np.float32))
             self.tflite_interpreter.invoke()
             emb = self.tflite_interpreter.get_tensor(output_details['index'])[0]
+            # External L2 normalization ensures TFLite output is safe and matches the rest of the inference pipeline.
+            norm = np.linalg.norm(emb)
+            if norm > 0:
+                emb = emb / norm
             return emb
 
         if self.embed_model is not None:
@@ -709,6 +759,9 @@ class PySideSpeakerApp(QMainWindow):
             emb = extract_model_embedding(emb_out)
             if emb.ndim > 1:
                 emb = emb[0]
+            norm = np.linalg.norm(emb)
+            if norm > 0:
+                emb = emb / norm
             return emb
 
         raise RuntimeError('No embedding model is loaded')
@@ -716,9 +769,6 @@ class PySideSpeakerApp(QMainWindow):
     def on_test_profile(self):
         if self.mic_sample is None:
             self.log('No sample available. Record mic or load WAV first.')
-            return
-
-        if not self.profile_embeddings:
             self.log('No profiles available. Build profiles first.')
             return
 

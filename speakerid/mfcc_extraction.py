@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.fftpack import dct
 
-from .config import FRAME_LENGTH, FRAME_STEP, FFT_LENGTH, NUM_MFCC, MFCC_TIME_STEPS, SAMPLE_RATE
+from .config import FRAME_LENGTH, FRAME_STEP, FFT_LENGTH, NUM_MFCC, MFCC_TIME_STEPS, SAMPLE_RATE, WINDOW_LENGTH
 
 
 def _hz_to_mel(hz: np.float32) -> np.float32:
@@ -55,7 +55,12 @@ def _mel_filterbank(
 
 
 
-def extract_mfcc_from_waveform(waveform: np.ndarray, debug: bool = False) -> np.ndarray:
+def extract_mfcc_from_waveform(
+    waveform: np.ndarray,
+    debug: bool = False,
+    window_length: int = WINDOW_LENGTH,
+    mfcc_time_steps: int = MFCC_TIME_STEPS,
+) -> np.ndarray:
     """
     Extract MFCC features from a raw 1-D float32 waveform.
 
@@ -67,14 +72,14 @@ def extract_mfcc_from_waveform(waveform: np.ndarray, debug: bool = False) -> np.
     if waveform.ndim != 1:
         raise ValueError("Input waveform must be 1D")
 
-    # --- 1. Cast and pad/truncate to exactly SAMPLE_RATE samples ---
+    # --- 1. Cast and pad/truncate to exactly window_length samples ---
     waveform = waveform.astype(np.float32)
     if debug:
         print("[DEBUG] waveform[:10]", np.array_str(waveform[:10], precision=6, suppress_small=True))
-    if waveform.size < SAMPLE_RATE:
-        waveform = np.pad(waveform, (0, SAMPLE_RATE - waveform.size), mode="constant")
+    if waveform.size < window_length:
+        waveform = np.pad(waveform, (0, window_length - waveform.size), mode="constant")
     else:
-        waveform = waveform[:SAMPLE_RATE]
+        waveform = waveform[:window_length]
     if debug:
         print("[DEBUG] padded waveform[:10]", np.array_str(waveform[:10], precision=6, suppress_small=True))
 
@@ -134,11 +139,11 @@ def extract_mfcc_from_waveform(waveform: np.ndarray, debug: bool = False) -> np.
         print("[DEBUG] mfccs[0][:10]", np.array_str(mfccs[0][:10], precision=6, suppress_small=True))
 
     # --- 9. Pad or trim to MFCC_TIME_STEPS ---
-    if mfccs.shape[0] < MFCC_TIME_STEPS:
+    if mfccs.shape[0] < mfcc_time_steps:
         mfccs = np.pad(
-            mfccs, ((0, MFCC_TIME_STEPS - mfccs.shape[0]), (0, 0)), mode="constant"
+            mfccs, ((0, mfcc_time_steps - mfccs.shape[0]), (0, 0)), mode="constant"
         )
     else:
-        mfccs = mfccs[:MFCC_TIME_STEPS]
+        mfccs = mfccs[:mfcc_time_steps]
 
     return mfccs.astype(np.float32)

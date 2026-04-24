@@ -53,7 +53,7 @@ from speakerid.config import (
     NUM_MFCC,
 )
 from speakerid.data import build_master_dataframe, summarize_corpus, train_test_split_speakers
-from speakerid.model import build_embedding_model
+from speakerid.model import build_embedding_model, get_embedding_model
 from speakerid.mfcc_extraction import extract_mfcc_from_waveform
 from speakerid.training import create_datasets, train_embedding_model, hyperparameter_search, generate_unknown_audio
 from speakerid.profiles import generate_voice_profiles
@@ -68,67 +68,260 @@ def get_output_path(*parts: str) -> str:
 
 
 def _plot_architecture_info(images_dir: str, model: tf.keras.Model) -> None:
-    layer_info = []
+    os.makedirs(images_dir, exist_ok=True)
+    rows = []
     for layer in model.layers:
+        output_shape = None
         try:
             output_shape = layer.output_shape
-        except AttributeError:
-            output_shape = getattr(layer, 'batch_input_shape', 'unknown')
-        layer_info.append((layer.name, output_shape, layer.count_params()))
-    fig, ax = plt.subplots(figsize=(10, 12))
+        except Exception:
+            pass
+
+        if output_shape is None:
+            try:
+                output_shape = layer.output.shape
+            except Exception:
+                pass
+
+        if output_shape is None and hasattr(layer, 'get_output_shape_at'):
+            try:
+                output_shape = layer.get_output_shape_at(0)
+            except Exception:
+                pass
+
+        if output_shape is None:
+            output_shape = 'unknown'
+
+        if not isinstance(output_shape, str):
+            output_shape = str(output_shape)
+
+        rows.append([
+            layer.name,
+            layer.__class__.__name__,
+            output_shape,
+            f"{layer.count_params():,}",
+        ])
+
+    num_rows = len(rows)
+    fig_height = max(4, 0.35 * num_rows + 2.5)
+    fig, ax = plt.subplots(figsize=(12, fig_height))
     ax.axis('off')
 
-    title = 'Model architecture layers and parameters'
-    lines = [f'{name}: output={shape}, params={params}' for name, shape, params in layer_info]
-    full_text = title + '\n\n' + '\n'.join(lines)
+    summary_text = (
+        f'Total layers: {num_rows}\n'
+        f'Total params: {model.count_params():,}\n'
+        f'Input shape: {model.input_shape}\n'
+        f'Output shape: {model.output_shape}'
+    )
+    ax.text(
+        0.01,
+        0.98,
+        summary_text,
+        fontsize=10,
+        va='top',
+        family='monospace',
+        bbox=dict(facecolor='white', alpha=0.7, edgecolor='black', boxstyle='round'),
+    )
 
-    ax.text(0.01, 0.99, full_text, fontsize=8, va='top', family='monospace')
+    table = ax.table(
+        cellText=rows,
+        colLabels=['Layer', 'Type', 'Output Shape', 'Parameters'],
+        cellLoc='left',
+        colLoc='left',
+        loc='center',
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(9)
+    table.scale(1.0, 1.1)
+
+    for (row, col), cell in table.get_celld().items():
+        cell.set_edgecolor('grey')
+        cell.set_linewidth(0.5)
+        if row == 0:
+            cell.set_text_props(weight='bold', color='black')
+            cell.set_facecolor('#f2f2f2')
+        elif col == 3:
+            cell._text.set_ha('right')
+        elif col == 2:
+            cell._text.set_ha('left')
+
+    ax.set_title('Model architecture layers and parameters', pad=20, fontsize=14)
+    plt.tight_layout()
+
     file_path = os.path.join(images_dir, 'architecture_layers.png')
-    plt.savefig(file_path, bbox_inches='tight')
+    plt.savefig(file_path, bbox_inches='tight', dpi=150)
     plt.close()
 
 
-def _plot_tdnn_structure(images_dir: str, model: tf.keras.Model) -> None:
-    """Plot a model architecture diagram to the images directory."""
-    os.makedirs(images_dir, exist_ok=True)
-    file_path = os.path.join(images_dir, 'tdnn_structure.png')
 
-    # Ensure Graphviz executable is in PATH for plot_model
-    graphviz_bin = '/opt/homebrew/bin'
-    if graphviz_bin not in os.environ.get('PATH', ''):
-        os.environ['PATH'] = graphviz_bin + os.pathsep + os.environ.get('PATH', '')
 
-    # Prefer graph picture if available (via graphviz). If unavailable, create a text summary.
-    try:
-        from tensorflow.keras.utils import plot_model
-        plot_model(model, to_file=file_path, show_shapes=True, show_layer_names=True, dpi=120)
-        print(f'Saved CNN model plot to {file_path}')
+def _get_history_series(history, keys, default=None):
+    for key in keys:
+        if key in history.history:
+            return history.history[key]
+    return default if default is not None else []
+
+
+def _series_has_nonzero(values):
+    return any(value != 0 and value is not None for value in values)
+
+
+def _save_history_plot(history, images_dir, train_keys, val_keys, title, ylabel, filename):
+    train_values = _get_history_series(history, train_keys)
+    val_values = _get_history_series(history, val_keys)
+    if not train_values and not val_values:
         return
-    except Exception as exc:
-        print(f'plot_model unavailable or failed: {exc}. Using fallback text plot.')
 
-    # Fallback to text summary. Produces an image even when graphviz not installed.
-    layer_info = [(layer.name, layer.output_shape, layer.count_params()) for layer in model.layers]
-    fig, ax = plt.subplots(figsize=(10, 12))
-    ax.axis('off')
+    show_train = bool(train_values)
+    show_val = bool(val_values)
 
-    title = 'CNN structure (fallback summary)'
-    lines = [f'{name}: output={shape}, params={params:,}' for name, shape, params in layer_info]
-    full_text = title + '\n\n' + '\n'.join(lines)
+    if not show_train and not show_val:
+        return
 
-    ax.text(0.01, 0.99, full_text, fontsize=8, va='top', family='monospace')
-    plt.savefig(file_path, bbox_inches='tight')
+    plt.figure(figsize=(10, 5))
+    if show_train:
+        plt.plot(train_values, label='train', marker='o', linewidth=1.5)
+    if show_val:
+        plt.plot(val_values, label='validation', marker='o', linewidth=1.5)
+    plt.xlabel('Epoch')
+    plt.ylabel(ylabel)
+    plt.title(title)
+    if show_train and show_val:
+        plt.legend()
+    elif show_val:
+        plt.legend(["validation"])
+    plt.grid(True, linestyle='--', alpha=0.3)
+    plt.tight_layout()
+    file_path = os.path.join(images_dir, filename)
+    plt.savefig(file_path, dpi=150)
     plt.close()
-    print(f'Saved CNN text summary to {file_path}')
+
+
+def _save_history_multi_plot(history, images_dir, series, title, ylabel, filename):
+    plt.figure(figsize=(10, 5))
+    plotted = False
+    for key_list, label, style in series:
+        values = _get_history_series(history, key_list)
+        if not values:
+            continue
+        plt.plot(values, label=label, marker='o', linewidth=1.5, **style)
+        plotted = True
+
+    if not plotted:
+        return
+
+    plt.xlabel('Epoch')
+    plt.ylabel(ylabel)
+    plt.title(title)
+    plt.legend()
+    plt.grid(True, linestyle='--', alpha=0.3)
+    plt.tight_layout()
+    file_path = os.path.join(images_dir, filename)
+    plt.savefig(file_path, dpi=150)
+    plt.close()
+
+
+def _plot_training_history(history, images_dir: str) -> None:
+    os.makedirs(images_dir, exist_ok=True)
+    _save_history_plot(history, images_dir, ['loss'], ['val_loss'], 'Training Loss', 'Loss', 'training_loss.png')
+    _save_history_plot(
+        history,
+        images_dir,
+        ['classification_accuracy', 'accuracy'],
+        ['val_classification_accuracy', 'val_accuracy'],
+        'Classification Accuracy',
+        'Accuracy',
+        'training_accuracy.png',
+    )
+    _save_history_multi_plot(
+        history,
+        images_dir,
+        [
+            (['open_set_accuracy'], 'Open-set Accuracy', {'color': 'tab:blue'}),
+            (['known_recall'], 'Known Recall', {'color': 'tab:green'}),
+            (['unknown_recall'], 'Unknown Recall', {'color': 'tab:orange'}),
+            (['roc_auc'], 'ROC AUC', {'color': 'tab:purple'}),
+            (['eer'], 'EER', {'color': 'tab:red'}),
+        ],
+        'Open-set Metrics',
+        'Value',
+        'training_open_set_metrics.png',
+    )
+
+
+def _plot_hyperparameter_search_results(trial_reports: list[dict], best_config: dict | None, images_dir: str) -> None:
+    if not trial_reports:
+        return
+
+    os.makedirs(images_dir, exist_ok=True)
+    learning_rates = [r['config']['learning_rate'] for r in trial_reports]
+    val_losses = [r['val_loss'] for r in trial_reports]
+    best_trial = next((r for r in trial_reports if r['config'] == best_config), None)
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(learning_rates, val_losses, marker='o', linewidth=2, color='tab:blue')
+    if best_trial is not None:
+        ax.scatter([best_trial['config']['learning_rate']], [best_trial['val_loss']], color='tab:red', s=100, zorder=3, label='best')
+
+    ax.set_xscale('log')
+    ax.set_xlabel('Learning rate')
+    ax.set_ylabel('Validation loss')
+    ax.set_title('Hyperparameter tuning: learning rate sweep')
+    ax.grid(True, linestyle='--', alpha=0.3)
+    if best_trial is not None:
+        ax.legend()
+        subtitle = f"Best lr={best_config.get('learning_rate'):.5f}, val_loss={best_trial['val_loss']:.4f}"
+        ax.text(0.98, 0.02, subtitle, transform=ax.transAxes, ha='right', va='bottom', fontsize=9, bbox=dict(facecolor='white', alpha=0.7))
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(images_dir, 'hyperparameter_selection.png'), dpi=150)
+    plt.close()
+
+
+def _plot_demo_results(images_dir: str, demo_accuracy: float, open_set_report: dict | None = None) -> None:
+    os.makedirs(images_dir, exist_ok=True)
+    labels = ['Demo accuracy']
+    values = [demo_accuracy]
+    colors = ['tab:blue']
+
+    if open_set_report is not None:
+        labels.extend(['Open-set accuracy', 'Known recall', 'Unknown recall'])
+        values.extend([
+            open_set_report.get('open_set_accuracy', 0.0) * 100,
+            open_set_report.get('known_recall', 0.0) * 100,
+            open_set_report.get('unknown_recall', 0.0) * 100,
+        ])
+        colors.extend(['tab:orange', 'tab:green', 'tab:purple'])
+
+    fig, ax = plt.subplots(figsize=(8, 4 + 0.5 * len(labels)))
+    y = list(range(len(labels)))[::-1]
+    ax.barh(y, values[::-1], color=colors[::-1], alpha=0.85)
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels[::-1])
+    ax.set_xlabel('Accuracy (%)')
+    ax.set_xlim(0, 100)
+    for i, value in enumerate(values[::-1]):
+        ax.text(value + 1.0, i, f'{value:.1f}%', va='center', fontsize=9)
+
+    if open_set_report is not None and open_set_report.get('roc_auc') is not None:
+        subtitle = f"ROC AUC={open_set_report['roc_auc']:.3f}, EER={open_set_report.get('eer', 0.0):.3f}"
+    else:
+        subtitle = 'Demo accuracy summary'
+    ax.set_title('Demo and open-set accuracy summary')
+    ax.text(0.5, -0.12, subtitle, ha='center', va='top', transform=ax.transAxes, fontsize=9, color='gray')
+    plt.tight_layout(rect=[0, 0.05, 1, 1])
+    file_path = os.path.join(images_dir, 'demo_results.png')
+    plt.savefig(file_path, dpi=150)
+    plt.close()
 
 
 def _build_subset_noise_plots(master_df: pd.DataFrame, images_dir: str) -> None:
     subset_keys = ['train-clean-100', 'train-clean-360', 'train-other-500']
-    subset_noise_dir = os.path.join(images_dir, 'subset_noise')
-    os.makedirs(subset_noise_dir, exist_ok=True)
+    os.makedirs(images_dir, exist_ok=True)
 
+    all_samples = []
     for subset in subset_keys:
-        subset_samples = master_df[master_df['file_path'].str.contains(os.path.join(DATA_ROOT, subset))]
+        subset_samples = master_df[master_df['file_path'].str.contains(os.path.join(DATA_ROOT, subset), na=False)]
         if subset_samples.empty:
             continue
 
@@ -139,24 +332,37 @@ def _build_subset_noise_plots(master_df: pd.DataFrame, images_dir: str) -> None:
         else:
             y = np.pad(y, (0, max(0, WINDOW_LENGTH - len(y))))
 
-        fig, ax = plt.subplots(2, 1, figsize=(10, 6))
+        rms = librosa.feature.rms(y=y, frame_length=512, hop_length=256)[0]
+        centroid = librosa.feature.spectral_centroid(y=y, sr=SAMPLE_RATE, n_fft=512, hop_length=256)[0]
+
+        all_samples.append((subset, y, rms, centroid))
+
+    if len(all_samples) < 2:
+        return
+
+    fig, axes = plt.subplots(len(all_samples), 2, figsize=(16, 5 * len(all_samples)), squeeze=False)
+    for row, (subset, y, rms, centroid) in enumerate(all_samples):
         t_axis = np.linspace(0, WINDOW_DURATION_SECONDS, len(y))
-        ax[0].plot(t_axis, y, color='tab:blue')
-        ax[0].set_title(f'{subset} waveform (first {WINDOW_DURATION_SECONDS}s)')
-        ax[0].set_xlabel('Time (s)')
-        ax[0].set_ylabel('Amplitude')
+        axes[row, 0].plot(t_axis, y, color='tab:blue')
+        axes[row, 0].set_title(f'{subset} waveform')
+        axes[row, 0].set_xlabel('Time (s)')
+        axes[row, 0].set_ylabel('Amplitude')
+        axes[row, 0].set_ylim(-1.0, 1.0)
 
-        D = librosa.amplitude_to_db(np.abs(librosa.stft(y, n_fft=512, hop_length=256)) + 1e-6)
-        img = ax[1].imshow(D, aspect='auto', origin='lower', cmap='magma', extent=[0, WINDOW_DURATION_SECONDS, 0, SAMPLE_RATE/2])
-        ax[1].set_title(f'{subset} spectrogram')
-        ax[1].set_xlabel('Time (s)')
-        ax[1].set_ylabel('Frequency (Hz)')
-        fig.colorbar(img, ax=ax[1], format='%+2.0f dB')
+        frames = np.linspace(0, WINDOW_DURATION_SECONDS, len(rms))
+        axes[row, 1].plot(frames, rms / np.max(rms + 1e-9), label='RMS (normalized)', color='tab:green')
+        axes[row, 1].plot(frames, centroid / (SAMPLE_RATE / 2), label='Spectral centroid', color='tab:orange')
+        axes[row, 1].set_title('Normalized RMS and spectral centroid')
+        axes[row, 1].set_xlabel('Time (s)')
+        axes[row, 1].set_ylabel('Normalized value')
+        axes[row, 1].legend(loc='upper right', fontsize='small')
+        axes[row, 1].grid(True, linestyle='--', alpha=0.3)
 
-        plt.tight_layout()
-        filename = os.path.join(subset_noise_dir, f'{subset}_noise_waveform_spectrogram.png')
-        plt.savefig(filename)
-        plt.close()
+    fig.suptitle('Subset audio comparison: waveform plus normalized energy/centroid', fontsize=16)
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    comparison_path = os.path.join(images_dir, 'subset_noise_comparison.png')
+    plt.savefig(comparison_path, dpi=150, bbox_inches='tight')
+    plt.close()
 
 
 def main() -> int:
@@ -193,56 +399,24 @@ def main() -> int:
     os.makedirs(results_dir, exist_ok=True)
 
     if os.path.exists(saved_tuning_path):
-        while True:
-            answer = input(
-                "Saved tuned parameters found in output/results. Use them? (Y/N): "
-            ).strip().upper()
-            if answer in {"Y", "N"}:
-                break
-            print("Please answer Y or N.")
+        try:
+            with open(saved_tuning_path, "r") as f:
+                saved = json.load(f)
+                use_saved_tuned_config = saved.get("best_config")
+                if use_saved_tuned_config is None:
+                    print("No best_config found in saved tuning file; retuning.")
+        except Exception as exc:
+            print(f"Could not load saved tuning config: {exc}. Retuning.")
+            use_saved_tuned_config = None
 
-        if answer == "Y":
-            try:
-                with open(saved_tuning_path, "r") as f:
-                    saved = json.load(f)
-                    use_saved_tuned_config = saved.get("best_config")
-                    if not use_saved_tuned_config:
-                        print("No best_config found in saved tuning file; retuning.")
-                        use_saved_tuned_config = None
-            except Exception as exc:
-                print(f"Could not load saved tuning config: {exc}. Retuning.")
-                use_saved_tuned_config = None
-    else:
-        answer = None
-        print("No saved tuning file found: auto-running hyperparameter tuning.")
-        use_saved_tuned_config = None
-
-    # Decide whether to wipe output files based on tuning prompt response.
-    temp_tuning = None
     perform_hyperparam_tuning = HYPERPARAM_TUNING
-
-    if os.path.exists(saved_tuning_path) and answer == "Y":
-        print("Using saved tuning: preserving output directory contents (no wipe).")
+    if use_saved_tuned_config is not None:
+        print("Using saved tuning config from output/results.")
         perform_hyperparam_tuning = False
-        # Keep the current config file and outputs as-is.
-        use_saved_tuned_config = use_saved_tuned_config or None
-    elif os.path.exists(saved_tuning_path) and answer == "N":
-        print("User chose N: wiping entire output directory and forcing new tuning.")
-        # Delete all outputs and old tuning file so we retrain from scratch.
-        shutil.rmtree(output_dir, ignore_errors=True)
-        if os.path.exists(saved_tuning_path):
-            try:
-                os.remove(saved_tuning_path)
-            except OSError:
-                pass
-        use_saved_tuned_config = None
-        perform_hyperparam_tuning = True
     else:
-        # No saved tuning file: follow CLEAN_OUTPUT behavior.
         if CLEAN_OUTPUT and os.path.exists(output_dir):
             print("CLEAN_OUTPUT enabled: wiping entire output directory.")
             shutil.rmtree(output_dir, ignore_errors=True)
-        use_saved_tuned_config = None
 
     # Re-create directory tree
     os.makedirs(output_dir, exist_ok=True)
@@ -250,12 +424,6 @@ def main() -> int:
     os.makedirs(models_dir, exist_ok=True)
     os.makedirs(corpus_dir, exist_ok=True)
     os.makedirs(results_dir, exist_ok=True)
-
-    # If hyperparameter JSON was backed up and we preserved it, restore it.
-    if temp_tuning is not None:
-        tuning_file = os.path.join(results_dir, "hyperparameter_tuning_results.json")
-        with open(tuning_file, "wb") as f:
-            f.write(temp_tuning)
 
     # subset speaker summary is now generated after train/test split,
     # so it reflects actual selected training speakers by target config.
@@ -302,7 +470,20 @@ def main() -> int:
         "| Test speakers:", test_df["ID"].nunique(),
     )
 
-    
+    # Create a validation split from the training speakers so validation metrics
+    # reflect the same speaker classes used during training.
+    val_ratio = 0.10
+    train_known = train_df[train_df["ID"] != UNKNOWN_LABEL]
+    val_df = train_known.sample(frac=val_ratio, random_state=42).reset_index(drop=True)
+    train_known = train_known.drop(val_df.index)
+    unknown_train = train_df[train_df["ID"] == UNKNOWN_LABEL]
+    train_df = pd.concat([train_known, unknown_train], ignore_index=True).reset_index(drop=True)
+
+    print(
+        "Validation samples:", len(val_df),
+        "| Validation speakers:", val_df["ID"].nunique(),
+        "| Training speakers after split:", train_df["ID"].nunique(),
+    )
 
     num_classes = len(label_encoder.classes_)
     print(f"Number of speaker classes: {num_classes} (used for dataset class coverage analysis)")
@@ -349,9 +530,15 @@ def main() -> int:
     # 5. Create datasets and train model
     effective_batch_size = BATCH_SIZE
     print(f"Creating training and validation datasets ({WINDOW_DURATION_SECONDS}s windows, batch_size={effective_batch_size})...")
-    train_ds, val_ds = create_datasets(train_df, test_df, batch_size=effective_batch_size)
+    train_ds, val_ds = create_datasets(
+        train_df,
+        val_df,
+        batch_size=effective_batch_size,
+        include_classification=False,
+    )
+    # val_ds is used for validation metrics during training and for plotting
 
-    # Embedding training path only
+    # Train a speaker-classification model and then export the embedding branch.
     if perform_hyperparam_tuning:
         if use_saved_tuned_config is not None:
             print(f"Using saved tuned parameters from {saved_tuning_path}: {use_saved_tuned_config}")
@@ -364,17 +551,21 @@ def main() -> int:
             )
             best_config = use_saved_tuned_config
         else:
-            embedding_model, best_config = hyperparameter_search(
+            embedding_model, best_config, trial_reports = hyperparameter_search(
                 train_ds=train_ds,
                 val_ds=val_ds,
                 train_size=len(train_df),
                 val_size=len(test_df),
                 num_classes=num_classes,
-                results_dir=OUTPUT_RESULTS_DIR,
+                results_dir=results_dir,
             )
             print(f"Using tuned hyperparams: {best_config}")
+            try:
+                _plot_hyperparameter_search_results(trial_reports, best_config, images_dir)
+                print(f"Saved hyperparameter tuning chart to {os.path.join(images_dir, 'hyperparameter_selection.png')}")
+            except Exception as exc:
+                print(f"Could not create hyperparameter tuning plot: {exc}")
     else:
-        # Build embedding model directly.
         embedding_model = build_embedding_model(num_classes=num_classes)
 
     embedding_model.summary()
@@ -393,6 +584,7 @@ def main() -> int:
         val_ds,
         train_size=len(train_df),
         val_size=len(test_df),
+        num_classes=num_classes,
         epochs=effective_epochs,
         debug_mode=DEBUG_MODE,
         checkpoint_path=None,
@@ -422,42 +614,25 @@ def main() -> int:
     history_df = pd.DataFrame(history.history)
     history_df.to_csv(history_csv_path, index=False)
     print(f"Saved training history CSV to {history_csv_path}")
+    print(f"Training history keys: {list(history.history.keys())}")
+    if 'val_classification_accuracy' in history.history:
+        print(f"Last val_classification_accuracy: {history.history['val_classification_accuracy'][-1]:.4f}")
+    elif 'val_accuracy' in history.history:
+        print(f"Last val_accuracy: {history.history['val_accuracy'][-1]:.4f}")
+    else:
+        print("Warning: validation accuracy not found in history. Ensure the classification output is included and validation data is properly configured.")
 
     if OPEN_SET_MODE:
         final_acc = history.history.get("accuracy", [])
         if final_acc:
             print(f"Finished training. Last recorded training accuracy: {final_acc[-1]:.4f}")
     else:
-        final_acc = history.history.get("val_accuracy", history.history.get("accuracy", []))
+        final_acc = history.history.get("val_classification_accuracy", history.history.get("classification_accuracy", history.history.get("accuracy", [])))
         if final_acc:
             print(f"Finished training. Last recorded accuracy: {final_acc[-1]:.4f}")
 
-    # Save training loss/accuracy plots
     try:
-        plt.figure(figsize=(10, 5))
-        plt.plot(history.history.get('loss', []), label='train_loss')
-        if not OPEN_SET_MODE:
-            plt.plot(history.history.get('val_loss', []), label='val_loss')
-        plt.xlabel('Epoch')
-        plt.ylabel('Loss')
-        plt.legend()
-        plt.title('Training/Validation Loss')
-        plt.grid(True, linestyle='--', alpha=0.3)
-        plt.savefig(os.path.join(images_dir, 'training_val_loss.png'))
-        plt.close()
-
-        plt.figure(figsize=(10, 5))
-        plt.plot(history.history.get('accuracy', []), label='train_accuracy')
-        if not OPEN_SET_MODE:
-            plt.plot(history.history.get('val_accuracy', []), label='val_accuracy')
-        plt.xlabel('Epoch')
-        plt.ylabel('Accuracy')
-        plt.legend()
-        plt.title('Training/Validation Accuracy')
-        plt.grid(True, linestyle='--', alpha=0.3)
-        plt.savefig(os.path.join(images_dir, 'training_val_accuracy.png'))
-        plt.close()
-
+        _plot_training_history(history, images_dir)
         print('Saved training curves to images folder.')
     except Exception as exc:
         print(f'Could not save training curve plots: {exc}')
@@ -473,9 +648,8 @@ def main() -> int:
 
     # show architecture diagrams
     try:
-        _plot_tdnn_structure(images_dir, embedding_model)
         _plot_architecture_info(images_dir, embedding_model)
-        print('Saved architecture diagrams.')
+        print('Saved architecture layers diagram.')
     except Exception as exc:
         print(f'Could not plot architecture diagrams: {exc}')
 
@@ -521,66 +695,71 @@ def main() -> int:
 
         tsne_coords = TSNE(n_components=2, init="pca", random_state=42, perplexity=30, n_iter=2500, learning_rate='auto').fit_transform(embeddings)
 
-        plt.figure(figsize=(8, 8))
         label_names = np.array(speaker_labels)
         unique_labels = np.unique(label_names)
-        colors = plt.cm.get_cmap("tab20", len(unique_labels))
+        num_labels = len(unique_labels)
+        fig_width = max(10, min(24, num_labels * 1.0))
+        fig_height = 8
+
+        fig, ax = plt.subplots(figsize=(fig_width, fig_height), constrained_layout=True)
+        colors = plt.cm.get_cmap("tab20", num_labels)
 
         for idx, lbl in enumerate(unique_labels):
             mask = label_names == lbl
-            plt.scatter(
+            ax.scatter(
                 tsne_coords[mask, 0],
                 tsne_coords[mask, 1],
                 s=40,
                 c=[colors(idx)],
                 label=lbl,
                 alpha=0.75,
+                edgecolors='none',
             )
 
-        plt.legend(markerscale=1.5, fontsize='small')
-        plt.title('Embedding t-SNE: speaker clusters with UNKNOWN/noise')
-        plt.xlabel('t-SNE dimension 1')
-        plt.ylabel('t-SNE dimension 2')
-        plt.grid(True, linestyle='--', alpha=0.4)
-        plt.tight_layout()
+        legend_cols = min(4, max(1, num_labels // 5))
+        ax.legend(
+            loc='upper left',
+            bbox_to_anchor=(1.02, 1.0),
+            ncol=legend_cols,
+            markerscale=1.5,
+            fontsize='small',
+            frameon=False,
+        )
+        ax.set_title('Embedding t-SNE: speaker clusters with UNKNOWN/noise')
+        ax.set_xlabel('t-SNE dimension 1')
+        ax.set_ylabel('t-SNE dimension 2')
+        ax.grid(True, linestyle='--', alpha=0.4)
         tsne_path = os.path.join(images_dir, 'embedding_tsne.png')
-        plt.savefig(tsne_path, dpi=150)
-        plt.close()
+        fig.savefig(tsne_path, dpi=150, bbox_inches='tight')
+        plt.close(fig)
         print(f"Saved embedding t-SNE scatter to {tsne_path}")
 
-        # Plot ROC curve for open-set evaluation (if available)
-        from speakerid.demo import run_open_set_evaluation
-        # You may need to pass test_df and voice_profiles here, adjust as needed
-        # Example: report = run_open_set_evaluation(embedding_model, voice_profiles, test_df)
-        # If report contains 'roc_auc' and 'eer', plot ROC
-        # (This is a placeholder, adapt to your actual open-set eval usage)
-        # if report.get('roc_auc') is not None and 'fpr' in report and 'tpr' in report:
-        #     plt.figure()
-        #     plt.plot(report['fpr'], report['tpr'], label=f"ROC curve (AUC = {report['roc_auc']:.2f})")
-        #     plt.plot([0, 1], [0, 1], 'k--', label='Chance')
-        #     plt.xlabel('False Positive Rate')
-        #     plt.ylabel('True Positive Rate')
-        #     plt.title('Open-set ROC Curve')
-        #     plt.legend(loc='lower right')
-        #     roc_path = os.path.join(images_dir, 'open_set_roc_curve.png')
-        #     plt.savefig(roc_path, dpi=150)
-        #     plt.close()
-        #     print(f"Saved open-set ROC curve to {roc_path}")
+
+    os.makedirs(models_dir, exist_ok=True)
+
+    export_model = embedding_model
+    if "classification" in embedding_model.output_names:
+        export_model = tf.keras.Model(
+            inputs=embedding_model.input,
+            outputs=embedding_model.get_layer("embedding").output,
+            name="speaker_id_embedding_export",
+        )
+        print("Exporting classification-trained model as an embedding-only export model.")
 
     keras_path = os.path.join(models_dir, "speaker_id_embedding_model.keras")
-    embedding_model.save(keras_path)
+    export_model.save(keras_path)
     print(f"Saved Keras embedding model to {keras_path}")
 
     # 7. Export the embedding model to TFLite for deployment
     # Print and assert input shape before export
-    expected_shape = (None, ) + embedding_model.input_shape[1:]
-    print(f"Exporting model with input shape: {embedding_model.input_shape}")
-    assert embedding_model.input_shape[1:] == (MFCC_TIME_STEPS, NUM_MFCC, 1), (
-        f"Model input shape is {embedding_model.input_shape}, expected (None, {MFCC_TIME_STEPS}, {NUM_MFCC}, 1). "
+    expected_shape = (None,) + export_model.input_shape[1:]
+    print(f"Exporting model with input shape: {export_model.input_shape}")
+    assert export_model.input_shape[1:] == (MFCC_TIME_STEPS, NUM_MFCC, 1), (
+        f"Model input shape is {export_model.input_shape}, expected (None, {MFCC_TIME_STEPS}, {NUM_MFCC}, 1). "
         "Check that you are not passing waveform data to the model before export."
     )
     print("Converting embedding model to TFLite format...")
-    converter = tf.lite.TFLiteConverter.from_keras_model(embedding_model)
+    converter = tf.lite.TFLiteConverter.from_keras_model(export_model)
     converter.target_spec.supported_ops = [
         tf.lite.OpsSet.TFLITE_BUILTINS,
         tf.lite.OpsSet.SELECT_TF_OPS,
@@ -631,6 +810,24 @@ def main() -> int:
         if open_set_report.get('eer_threshold') is not None:
             cosine_threshold = float(open_set_report['eer_threshold'])
             print(f"  using EER threshold for demo: {cosine_threshold:.4f}")
+
+        if open_set_report.get('roc_fpr') and open_set_report.get('roc_tpr'):
+            try:
+                plt.figure(figsize=(8, 6))
+                plt.plot(open_set_report['roc_fpr'], open_set_report['roc_tpr'], label=f"ROC AUC = {open_set_report['roc_auc']:.3f}")
+                plt.plot([0, 1], [0, 1], 'k--', label='Chance')
+                plt.xlabel('False Positive Rate')
+                plt.ylabel('True Positive Rate')
+                plt.title('Open-set ROC Curve')
+                plt.legend(loc='lower right')
+                plt.grid(True, linestyle='--', alpha=0.3)
+                roc_path = os.path.join(images_dir, 'open_set_roc_curve.png')
+                plt.tight_layout()
+                plt.savefig(roc_path, dpi=150)
+                plt.close()
+                print(f"Saved open-set ROC curve to {roc_path}")
+            except Exception as exc:
+                print(f"Could not save open-set ROC curve: {exc}")
     else:
         print("Closed-set mode: skipping open-set evaluation, using classic val accuracy instead")
 
@@ -639,9 +836,12 @@ def main() -> int:
         profiles,
         train_df,
         cosine_threshold=cosine_threshold,
+        images_dir=images_dir,
+        open_set_report=open_set_report if OPEN_SET_MODE else None,
     )
 
     print(f"Overall demo accuracy: {accuracy:.2f}%")
+    _plot_demo_results(images_dir, accuracy, open_set_report if OPEN_SET_MODE else None)
 
     # 10. Optional live demo with audio playback
     print("\nStarting live audio demo...")

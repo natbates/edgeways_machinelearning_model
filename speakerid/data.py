@@ -4,6 +4,7 @@ from typing import Tuple
 
 import pandas as pd
 import numpy as np
+import soundfile as sf
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 
@@ -78,6 +79,13 @@ def scan_audio_files(max_bytes_per_subset: Optional[int] = None) -> pd.DataFrame
                 continue
 
             if max_bytes_per_subset is not None and subset_bytes.get(subset, 0) + file_size > max_bytes_per_subset:
+                continue
+
+            try:
+                with sf.SoundFile(file_path) as sf_desc:
+                    if sf_desc.frames <= 0:
+                        continue
+            except Exception:
                 continue
 
             if max_bytes_per_subset is not None:
