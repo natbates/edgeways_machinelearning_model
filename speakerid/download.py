@@ -1,6 +1,7 @@
-"""Utilities to download and extract the LibriSpeech train-clean-100 subset.
+"""Download and extract LibriSpeech dataset archives.
 
-This keeps all downloading logic in Python (no notebook `!wget` calls).
+This module checks for extracted dataset files, downloads
+missing archives, and extracts the audio data into the project.
 """
 
 from __future__ import annotations
@@ -8,7 +9,6 @@ from __future__ import annotations
 import os
 import tarfile
 import urllib.request
-
 from .config import (
     DATA_ROOT,
     LIBRISPEECH_SUBSETS,
@@ -18,13 +18,13 @@ from .config import (
 
 
 def _archive_path(subset: str) -> str:
-    """Return the path where the tar.gz archive should live for subset."""
+    """Return the expected archive path for a dataset subset."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(DATA_ROOT)))
     return os.path.join(root, f"{subset}.tar.gz")
 
 
 def dataset_present() -> bool:
-    """Check if LibriSpeech subsets and metadata exist under DATA_ROOT."""
+    """Return True if the extracted LibriSpeech data and metadata are available."""
     speakers_txt = os.path.join(DATA_ROOT, SPEAKERS_META)
     if not os.path.isfile(speakers_txt):
         return False
@@ -36,7 +36,7 @@ def dataset_present() -> bool:
 
 
 def _ensure_archive_downloaded(subset: str):
-    """Ensure the subset archive exists and is valid, re-download if corrupt."""
+    """Make sure a subset archive exists and is a valid tar file."""
     archive_path = _archive_path(subset)
     if os.path.exists(archive_path):
         if not tarfile.is_tarfile(archive_path):
@@ -48,10 +48,7 @@ def _ensure_archive_downloaded(subset: str):
 
 
 def download_archive(subset: str) -> str:
-    """Download a LibriSpeech subset archive if not already present.
-
-    Returns path to the downloaded archive.
-    """
+    """Download a LibriSpeech archive if it is not already present."""
     url = LIBRISPEECH_URLS.get(subset)
     if not url:
         raise ValueError(f"Unknown subset: {subset}")
@@ -78,7 +75,7 @@ def download_archive(subset: str) -> str:
 
 
 def extract_archive(archive_path: str) -> None:
-    """Extract a LibriSpeech archive into extracted_data/LibriSpeech."""
+    """Extract a LibriSpeech archive into the data folder."""
     target_root = os.path.dirname(os.path.abspath(DATA_ROOT))
     os.makedirs(target_root, exist_ok=True)
 
@@ -96,7 +93,7 @@ def extract_archive(archive_path: str) -> None:
 
 
 def ensure_librispeech_available() -> None:
-    """Ensure all configured LibriSpeech subsets are downloaded and extracted."""
+    """Download and extract all configured LibriSpeech subsets if needed."""
     if dataset_present():
         print(f"LibriSpeech data already present under {DATA_ROOT}.")
         return

@@ -1,11 +1,15 @@
-import os
-from typing import Dict, List, Optional, Tuple
+"""Build speaker voice profiles and visualization outputs.
 
+This module generates speaker profile embeddings from audio segments,
+cleans profile vectors, and creates t-SNE plots for inspection.
+"""
+
+import os
+from typing import Dict, List
 import matplotlib.pyplot as plt
 import numpy as np
 import librosa
 from sklearn.manifold import TSNE
-
 from .demo import is_voice
 from .mfcc_extraction import extract_mfcc_from_waveform
 from .model import extract_model_embedding, get_embedding_model

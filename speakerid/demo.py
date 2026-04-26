@@ -1,13 +1,16 @@
-from typing import Dict, List, Optional, Tuple
-from collections import deque
+"""Evaluation and demo utilities for speaker identification.
 
+This module contains functions to run open-set evaluation,
+visualize confusion matrices, and process stitched audio sequences.
+"""
+
+from typing import Dict, List, Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import os
 import pandas as pd
 import librosa
 from sklearn.metrics import confusion_matrix, roc_curve, auc
-
 from .mfcc_extraction import extract_mfcc_from_waveform
 from .model import extract_model_embedding, get_embedding_model
 from .config import (
@@ -23,6 +26,7 @@ from .config import (
 )
 
 def generate_unknown_audio(target_length: int):
+    # Create a silence/noise segment for unknown speaker examples.
     r = np.random.rand()
     if r < 0.5:
         return np.zeros(target_length, dtype="float32")
@@ -45,12 +49,19 @@ def generate_stitched_audio(
     num_segments: int = NUM_DEMO_SEGMENTS,
     segment_length: int = WINDOW_LENGTH,
     sample_rate: int = SAMPLE_RATE,
+    unknown_ratio: float = 0.25,
 ) -> Tuple[np.ndarray, List[str]]:
     """Concatenate random segments from speakers into a single stream."""
     stitched_audio = []
     labels: List[str] = []
 
+    # Mix known-speaker segments with synthetic unknown segments.
     for _ in range(num_segments):
+        if np.random.rand() < unknown_ratio:
+            stitched_audio.append(generate_unknown_audio(segment_length))
+            labels.append(UNKNOWN_LABEL)
+            continue
+
         speaker_id = np.random.choice(speaker_ids)
         speaker_files = train_df[train_df["ID"] == speaker_id]["file_path"].tolist()
         if not speaker_files:
@@ -78,6 +89,7 @@ def generate_stitched_audio(
 
 
 def normalize_embedding(vec: np.ndarray) -> np.ndarray:
+    # Scale the vector so its length is 1.
     norm = float(np.linalg.norm(vec))
     if norm <= 0.0:
         return vec
@@ -85,11 +97,13 @@ def normalize_embedding(vec: np.ndarray) -> np.ndarray:
 
 
 def is_voice(segment: np.ndarray, energy_threshold: float = 1e-5) -> bool:
+    # Simple energy check for voice activity.
     energy = np.mean(np.square(segment.astype(np.float32)))
     return energy > energy_threshold
 
 
 def cohort_normalize_scores(scores: List[float]) -> List[float]:
+    # Standardize score values relative to the current cohort.
     mean_score = np.mean(scores)
     std_score = np.std(scores) if np.std(scores) > 1e-8 else 1.0
     return [(s - mean_score) / std_score for s in scores]
@@ -110,7 +124,7 @@ def smooth_prediction(
     threshold: float,
     fallback: str = UNKNOWN_LABEL,
 ) -> str:
-    """Return a smoothed label from recent predictions and scores."""
+    """Smooth recent predictions by majority vote and score threshold."""
     if not history_predictions:
         return fallback
 
@@ -227,6 +241,7 @@ def run_demo(
     segment_length: int = WINDOW_LENGTH,
     sample_rate: int = SAMPLE_RATE,
     cosine_threshold: float = COSINE_MIN_CONFIDENCE,
+    unknown_ratio: float = 0.25,
     images_dir: Optional[str] = None,
     open_set_report: Optional[dict] = None,
 ) -> float:
@@ -239,6 +254,7 @@ def run_demo(
         num_segments=num_segments,
         segment_length=segment_length,
         sample_rate=sample_rate,
+        unknown_ratio=unknown_ratio,
     )
 
     num_full_segments = len(stream) // segment_length
@@ -256,6 +272,7 @@ def run_demo(
     print(f"{'Segment':<8} | {'Predicted ID':<15} | {'Actual ID':<15} | {'Cosine':<10} | Match")
     print("-" * 70)
 
+    # Use the embedding branch so output is a fixed-size speaker vector.
     embedding_model = get_embedding_model(embedding_model)
 
     for i in range(num_full_segments):
@@ -282,7 +299,7 @@ def run_demo(
             for profile_vec in voice_profiles.values():
                 scores.append(cosine_similarity(emb, profile_vec))
 
-            # Choose the best speaker by raw cosine score, then reject if the match is ambiguous.
+            # Pick the speaker with the highest cosine score, then reject if it is too close to the second best.
             sorted_idx = np.argsort(scores)[::-1]
             best_idx = int(sorted_idx[0])
             best_score = float(scores[best_idx])
@@ -294,8 +311,7 @@ def run_demo(
             if best_score < effective_threshold or score_gap < COSINE_MARGIN:
                 predicted = UNKNOWN_LABEL
 
-        # Apply a confidence threshold: if similarity is too low,
-        # treat the segment as unknown instead of forcing a match.
+        # If the best score is below threshold, mark this segment as unknown.
         if best_score < effective_threshold:
             predicted = UNKNOWN_LABEL
 
@@ -307,11 +323,8 @@ def run_demo(
 
         smoothed_predicted = smooth_prediction(last_predictions, last_scores, effective_threshold)
 
-        # Map silence/unknown to SILENCE_LABEL as external output
+        # Convert unknown segments to the external silence label.
         predicted_label = SILENCE_LABEL if smoothed_predicted == UNKNOWN_LABEL else smoothed_predicted
-
-        actual = ground_truth[i] if i < len(ground_truth) else "?"
-        actual_label = SILENCE_LABEL if actual == UNKNOWN_LABEL else actual
 
         actual = ground_truth[i] if i < len(ground_truth) else "?"
         actual_label = SILENCE_LABEL if actual == UNKNOWN_LABEL else actual
@@ -335,7 +348,7 @@ def run_demo(
         _plot_demo_score_histogram(images_dir, segment_scores, segment_matches, effective_threshold)
         _plot_segment_scores(images_dir, segment_scores, predicted_labels, actual_labels, effective_threshold)
 
-    # Confusion matrix is not generated by default for large open-set speaker sets.
+    # Skip confusion matrix for open-set evaluation with many speaker labels.
     print('Skipping confusion matrix generation for open-set speaker evaluation.')
     return accuracy
 def run_open_set_evaluation(
@@ -370,11 +383,12 @@ def run_open_set_evaluation(
         known_candidates = known_df[known_df["ID"].isin(speaker_ids)]
         unknown_candidates = test_df[~test_df["ID"].isin(speaker_ids)]
 
+        # Use a balanced set of known and unknown samples for open-set evaluation.
         n_half = max(1, max_samples // 2)
         known_samples = known_candidates.sample(n=min(n_half, len(known_candidates)), random_state=42)
         unknown_samples = unknown_candidates.sample(n=min(n_half, len(unknown_candidates)), random_state=42)
 
-        # if there are not enough genuine unknown speakers in test set, generate synthetic unknown samples.
+        # If there are not enough unknown samples, add some synthetic unknown examples.
         generated_unknown = pd.DataFrame()
         n_needed = n_half - len(unknown_samples)
         if n_needed > 0:
@@ -388,6 +402,7 @@ def run_open_set_evaluation(
     else:
         samples = test_df.sample(n=min(max_samples, len(test_df)), random_state=42)
 
+    # Store labels and scores for evaluation metrics.
     y_true = []
     y_best_speakers = []
     y_pred = []
@@ -448,7 +463,7 @@ def run_open_set_evaluation(
         y_pred.append(pred_speaker)
         y_scores.append(best_score)
 
-    # Compute open-set metrics for known vs unknown
+    # Compute open-set metrics using the known/unknown binary labels
     y_true_binary = [1 if x != UNKNOWN_LABEL else 0 for x in y_true]
     y_pred_binary = [1 if x != UNKNOWN_LABEL else 0 for x in y_pred]
 

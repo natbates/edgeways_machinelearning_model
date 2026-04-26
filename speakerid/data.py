@@ -1,13 +1,17 @@
+"""Load LibriSpeech metadata and prepare training/validation splits.
+
+This module reads speaker metadata, filters target speakers,
+and produces stratified train/test splits for speaker identification.
+"""
+
 import json
 import os
-from typing import Tuple
-
+from typing import Optional, Tuple
 import pandas as pd
 import numpy as np
 import soundfile as sf
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
-
 from .config import (
     DATA_ROOT,
     SPEAKERS_META,
@@ -48,16 +52,16 @@ from typing import Optional
 
 
 def scan_audio_files(max_bytes_per_subset: Optional[int] = None) -> pd.DataFrame:
-    """Scan all LibriSpeech subsets for .flac files and extract speaker IDs.
+    """Scan LibriSpeech directories for .flac files and speaker IDs.
 
-    - if max_bytes_per_subset is None, use all available files in each subset
-    - if set, limit each subset to that many bytes (useful for low-disk environments)
+    If max_bytes_per_subset is None, use all files in each subset.
+    Otherwise stop after the requested byte budget is reached.
     """
     root_dir = os.path.join(DATA_ROOT)
     if not os.path.exists(root_dir):
         raise FileNotFoundError(
             f"Audio root directory not found at {root_dir}. "
-            "Make sure LibriSpeech subsets are extracted correctly."
+            "Extract the LibriSpeech subsets before running this code."
         )
 
     subset_bytes = {subset: 0 for subset in LIBRISPEECH_SUBSETS}
@@ -100,7 +104,7 @@ def scan_audio_files(max_bytes_per_subset: Optional[int] = None) -> pd.DataFrame
 
 
 def build_master_dataframe() -> pd.DataFrame:
-    """Build the master dataframe linking audio paths to speaker metadata."""
+    """Return a dataframe that combines audio file paths with speaker metadata."""
     speaker_df = load_speaker_metadata()
     files_df = scan_audio_files()
 
@@ -114,13 +118,12 @@ def build_master_dataframe() -> pd.DataFrame:
 def train_test_split_speakers(
     master_df: pd.DataFrame,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, LabelEncoder]:
-    """Filter low-sample speakers and perform stratified train/test split.
+    """Filter low-sample speakers and split speakers into train/test sets.
 
-    This function also injects a small number of "unknown" (silence / noise) examples
-    into the training set so the model can learn a dedicated representation for
-    non-speech/out-of-vocabulary audio.
+    This also adds some unknown (silence/noise) examples to the training set
+    so the model can learn a separate unknown-class representation.
 
-    Returns train_df, test_df, and fitted LabelEncoder.
+    Returns train_df, test_df, and a fitted LabelEncoder.
     """
     speaker_counts = master_df["ID"].value_counts()
     valid_speakers = speaker_counts[speaker_counts >= MIN_SAMPLES_PER_SPEAKER].index
@@ -219,7 +222,7 @@ def summarize_corpus(master_df, output_dir=None, n_preview=20):
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
-        # This full table can be large; we save only first n_preview slices and speaker stats.
+        # Only save the first preview rows here, since the full table can be large.
         sample_path = os.path.join(output_dir, "corpus_preview.csv")
         master_df.head(n_preview).to_csv(sample_path, index=False)
 

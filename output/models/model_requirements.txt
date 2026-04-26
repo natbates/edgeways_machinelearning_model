@@ -1,16 +1,15 @@
-Speaker Embedding Model (2.0s) Requirements
----------------------------------------------
-Sample rate: 16000 Hz (configured SAMPLE_RATE)
-Window duration: 2.0 seconds
-Window length (samples): 32000
-Input tensor shape: (1, WINDOW_LENGTH) float32 (mono PCM)
-Internal features: MFCCs computed via tf.signal (frame_length=512, frame_step=256, num_mfcc=64)
-Embedding dimension: 64 (dense layer 'embedding')
-Training batch size: 64
-Training epochs: 14
-Voice profile speakers: 55
-Segments per profile: 80 (2.0s each)
-Demo segments: 60 (stitched 2.0s windows)
-Cosine similarity: used to match stream embeddings to voice profiles
-Cosine confidence threshold: COSINE_MIN_CONFIDENCE from config (segments below this may be UNKNOWN)
-Output tensor shape (TFLite): (1, 128) float32 embedding vector.
+Speaker Embedding Model (2.0s) Requirements: 
+- Sample rate: 16000 Hz (configured SAMPLE_RATE)
+- Window duration: 2.0 seconds
+- Window length (samples): 32000
+- Input tensor shape: (1, 200, 40, 1) float32 (MFCC features)
+- Internal features: MFCCs computed via tf.signal (frame_length=512, frame_step=160, num_mfcc=40)
+- Embedding dimension: 128 (dense layer 'embedding')
+- Training batch size: 64
+- Training epochs: 20
+- Voice profile speakers: 65
+- Segments per profile: 96 (2.0s each)
+- Demo segments: 60 (stitched 2.0s windows)
+- Cosine similarity: used to match stream embeddings to voice profiles
+- Cosine confidence threshold: COSINE_MIN_CONFIDENCE from config (segments below this may be UNKNOWN)
+- Output tensor shape (TFLite): (1, 128) float32 embedding vector.

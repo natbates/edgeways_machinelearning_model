@@ -1,11 +1,15 @@
-from typing import Tuple
+"""Create datasets, train speaker embedding models, and search hyperparameters.
 
+This module builds training and validation datasets from LibriSpeech,
+applies augmentation, trains the embedding model, and saves results.
+"""
+
+from typing import Tuple
 import os
 import json
 import numpy as np
 import tensorflow as tf
 import librosa
-
 from .mfcc_extraction import extract_mfcc_from_waveform
 from .config import (
     OUTPUT_IMAGES_DIR,
@@ -15,8 +19,8 @@ from .config import (
     MFCC_TIME_STEPS,
     EMBEDDING_DIM,
     BATCH_SIZE,
-    TRIPLET_BATCH_CLASSES,
-    TRIPLET_SAMPLES_PER_CLASS,
+    BALANCED_BATCH_CLASSES,
+    BALANCED_SAMPLES_PER_CLASS,
     TSNE_PROFILE_SEGMENTS,
     TSNE_PROFILE_SPEAKERS,
     EPOCHS,
@@ -28,10 +32,6 @@ from .config import (
     DEBUG_VALIDATION_STEPS,
     HYPERPARAM_TUNING_TRIALS,
     HYPERPARAM_TUNING_EPOCHS,
-    TRIPLET_MARGIN,
-    ARC_FACE_SCALE,
-    ARC_FACE_MARGIN,
-    ARC_FACE_LABEL_SMOOTHING,
     AUGMENT_REVERB_PROB,
     AUGMENT_SPEC_MASK_PROB,
     AUGMENT_BACKGROUND_NOISE_PROB,
@@ -50,107 +50,6 @@ def _get_history_scalar(history, keys, default=0.0):
         if values:
             return float(values[-1])
     return float(default)
-
-
-def _pairwise_distances(embeddings: tf.Tensor, squared: bool = False) -> tf.Tensor:
-    """Compute pairwise distances between embeddings."""
-    # Efficient pairwise dot product
-    dot = tf.matmul(embeddings, embeddings, transpose_b=True)
-    square_norm = tf.linalg.diag_part(dot)
-    distances = tf.expand_dims(square_norm, axis=1) - 2.0 * dot + tf.expand_dims(square_norm, axis=0)
-    distances = tf.maximum(distances, 0.0)
-
-    if not squared:
-        # Numerical stability
-        mask = tf.equal(distances, 0.0)
-        distances = tf.sqrt(distances + tf.cast(mask, tf.float32) * 1e-16)
-        distances = distances * (1.0 - tf.cast(mask, tf.float32))
-
-    return distances
-
-
-def _batch_hard_triplet_loss(labels: tf.Tensor, embeddings: tf.Tensor, margin: float = TRIPLET_MARGIN) -> tf.Tensor:
-    """Batch-hard triplet loss using cosine similarity for verification-style embeddings."""
-    labels = tf.cast(tf.reshape(labels, [-1]), tf.int32)
-    embeddings = tf.math.l2_normalize(embeddings, axis=1)
-
-    cosine_sim = tf.matmul(embeddings, embeddings, transpose_b=True)
-
-    adjacency = tf.equal(tf.expand_dims(labels, axis=0), tf.expand_dims(labels, axis=1))
-    adjacency_not = tf.logical_not(adjacency)
-
-    batch_size = tf.shape(labels)[0]
-    mask_anchor_positive = tf.cast(adjacency, tf.float32) - tf.eye(batch_size, dtype=tf.float32)
-    mask_anchor_negative = tf.cast(adjacency_not, tf.float32)
-
-    neg_inf = tf.constant(-1e9, dtype=cosine_sim.dtype)
-    hardest_positive = tf.reduce_max(cosine_sim * mask_anchor_positive + neg_inf * (1.0 - mask_anchor_positive), axis=1)
-    hardest_negative = tf.reduce_max(cosine_sim * mask_anchor_negative + neg_inf * (1.0 - mask_anchor_negative), axis=1)
-
-    tloss = tf.maximum(hardest_negative - hardest_positive + margin, 0.0)
-    return tf.reduce_mean(tloss)
-
-
-@tf.keras.utils.register_keras_serializable(package='speakerid')
-def _triplet_loss(y_true: tf.Tensor, y_pred: tf.Tensor) -> tf.Tensor:
-    # Keep the same signature/name used in model compile/config persisted in saved model.
-    return _batch_hard_triplet_loss(y_true, y_pred, margin=TRIPLET_MARGIN)
-
-
-class ArcFaceLoss(tf.keras.losses.Loss):
-    """ArcFace-style classification loss using cosine logits and angular margin."""
-
-    def __init__(self, num_classes: int, scale: float = ARC_FACE_SCALE, margin: float = ARC_FACE_MARGIN, reduction=tf.keras.losses.Reduction.SUM_OVER_BATCH_SIZE, name='arc_face_loss'):
-        super().__init__(reduction=reduction, name=name)
-        self.num_classes = num_classes
-        self.scale = scale
-        self.margin = margin
-        self.label_smoothing = ARC_FACE_LABEL_SMOOTHING
-        try:
-            self.cross_entropy = tf.keras.losses.SparseCategoricalCrossentropy(
-                from_logits=True,
-                label_smoothing=self.label_smoothing,
-                reduction=tf.keras.losses.Reduction.NONE,
-            )
-        except TypeError:
-            self.cross_entropy = tf.keras.losses.SparseCategoricalCrossentropy(
-                from_logits=True,
-                reduction=tf.keras.losses.Reduction.NONE,
-            )
-
-    def call(self, y_true: tf.Tensor, y_pred: tf.Tensor) -> tf.Tensor:
-        y_true = tf.cast(tf.reshape(y_true, [-1]), tf.int32)
-        logits = tf.cast(y_pred, tf.float32)
-        cosine = logits / self.scale
-        cosine = tf.clip_by_value(cosine, -1.0 + 1e-7, 1.0 - 1e-7)
-        theta = tf.acos(cosine)
-        cos_theta_m = tf.cos(theta + self.margin)
-
-        one_hot = tf.one_hot(y_true, depth=self.num_classes, dtype=tf.float32)
-        margin_logits = logits * (1.0 - one_hot) + cos_theta_m * self.scale * one_hot
-        loss = self.cross_entropy(y_true, margin_logits)
-        return tf.reduce_mean(loss)
-
-    def get_config(self):
-        config = super().get_config()
-        config.update(
-            {
-                "num_classes": self.num_classes,
-                "scale": self.scale,
-                "margin": self.margin,
-                "label_smoothing": self.label_smoothing,
-            }
-        )
-        return config
-
-
-def _infer_num_classes_from_model(model: tf.keras.Model) -> int:
-    output_shape = model.output_shape
-    if isinstance(output_shape, dict) and "classification" in output_shape:
-        return int(output_shape["classification"][-1])
-    if isinstance(output_shape, (list, tuple)) and len(output_shape) >= 2:
-        return int(output_shape[1][-1])
-    raise ValueError("Unable to infer num_classes from the model output shape.")
 
 
 class ProfileDistanceAndOpenSetCallback(tf.keras.callbacks.Callback):
@@ -309,22 +208,22 @@ def _prepare_audio_for_training(
                 except Exception:
                     pass
 
-            if np.random.rand() < 0.20:
-                steps = np.random.randint(-AUGMENT_MAX_PITCH_STEPS, AUGMENT_MAX_PITCH_STEPS + 1)
-                try:
-                    y = librosa.effects.pitch_shift(y.astype(np.float32), sr=sample_rate, n_steps=steps)
-                except Exception:
-                    pass
+                if np.random.rand() < 0.20:
+                    steps = np.random.randint(-AUGMENT_MAX_PITCH_STEPS, AUGMENT_MAX_PITCH_STEPS + 1)
+                    try:
+                        y = librosa.effects.pitch_shift(y.astype(np.float32), sr=sample_rate, n_steps=steps)
+                    except Exception:
+                        pass
 
-            if np.random.rand() < AUGMENT_BACKGROUND_NOISE_PROB:
-                y = y + np.random.normal(scale=0.015, size=y.shape)
+                if np.random.rand() < AUGMENT_BACKGROUND_NOISE_PROB:
+                    y = y + np.random.normal(scale=0.015, size=y.shape)
 
-            if np.random.rand() < AUGMENT_REVERB_PROB:
-                y = _apply_reverberation(y)
+                if np.random.rand() < AUGMENT_REVERB_PROB:
+                    y = _apply_reverberation(y)
 
-            if np.random.rand() < 0.10:
-                offset = np.random.randint(-100, 101)
-                y = np.roll(y, offset)
+                if np.random.rand() < 0.10:
+                    offset = np.random.randint(-100, 101)
+                    y = np.roll(y, offset)
 
         y = np.clip(y, -1.0, 1.0)
 
@@ -352,8 +251,8 @@ def _balanced_batch_generator(
     labels = df["label"].unique()
     label_map = _build_label_index_map(df)
     class_candidates = list(label_map.keys())
-    classes_per_batch = min(len(class_candidates), TRIPLET_BATCH_CLASSES)
-    samples_per_class = min(TRIPLET_SAMPLES_PER_CLASS, max(1, batch_size // classes_per_batch))
+    classes_per_batch = min(len(class_candidates), BALANCED_BATCH_CLASSES)
+    samples_per_class = min(BALANCED_SAMPLES_PER_CLASS, max(1, batch_size // classes_per_batch))
     actual_batch_size = classes_per_batch * samples_per_class
 
     while True:
@@ -482,7 +381,7 @@ def audio_generator(
                     if augment:
                         y = _augment_audio(y, sample_rate=sample_rate)
 
-                        # inject low-level background/nuisance noise to improve noise robustness
+                        # Add background noise to improve robustness.
                         if np.random.rand() < 0.25:
                             y = _inject_background_noise(y, scale=np.random.uniform(0.02, 0.1))
 
@@ -505,9 +404,8 @@ def create_datasets(
 ) -> Tuple[tf.data.Dataset, tf.data.Dataset]:
     """Create tf.data.Dataset objects for MFCC training and validation.
 
-    For verification-style embedding training, return (x, y) pairs where y is
-    the integer speaker label used by the triplet loss.
-    For optional classification training, return a dict with both embedding and
+    Return (x, y) pairs where y is the integer speaker label.
+    For optional multi-output training, return a dict with both embedding and
     classification labels.
     """
     batch_output_signature = (
@@ -565,7 +463,7 @@ def hyperparameter_search(
     num_classes: int = None,
     results_dir: str = None,
 ):
-    """Brute-force grid-like tuning for key TDNN hyperparameters for embedding model."""
+    """Tune TDNN hyperparameters for the embedding model."""
     best_model = None
     best_val_loss = float("inf")
     best_config = None
@@ -573,10 +471,12 @@ def hyperparameter_search(
     trial_reports = []
 
     candidate_configs = [
-        {"learning_rate": 0.0005, "dropout_rate": 0.20},
+        {"learning_rate": 0.0005, "dropout_rate": 0.18},
         {"learning_rate": 0.0006, "dropout_rate": 0.20},
-        {"learning_rate": 0.0007, "dropout_rate": 0.25},
-        {"learning_rate": 0.0008, "dropout_rate": 0.25},
+        {"learning_rate": 0.0007, "dropout_rate": 0.22},
+        {"learning_rate": 0.0008, "dropout_rate": 0.24},
+        {"learning_rate": 0.0009, "dropout_rate": 0.26},
+        {"learning_rate": 0.0010, "dropout_rate": 0.28},
     ]
 
     # Limit to configured trials if smaller than candidate list.
@@ -587,7 +487,7 @@ def hyperparameter_search(
         print(f"Tuning trial {idx}/{len(candidate_configs)}: {config}")
         model = build_embedding_model(
             num_classes=num_classes,
-            dense_units=96,
+            dense_units=128,
             dropout_rate=config["dropout_rate"],
             embedding_dim=EMBEDDING_DIM,
             learning_rate=config["learning_rate"],
@@ -661,12 +561,12 @@ def train_embedding_model(
     segments_per_speaker: int = None,
     callback_segment_length: int = WINDOW_LENGTH,
     callback_mfcc_time_steps: int = MFCC_TIME_STEPS,
+    save_profile_heatmap: bool = False,
 ):
-    """Train the speaker embedding model for verification-style matching.
+    """Train the speaker model and embedding backbone.
 
-    The training objective is primarily embedding separation via triplet loss.
-    This keeps the model compatible with mobile TFLite deployment and voice
-    profile matching without requiring a fixed speaker classification head.
+    Default training uses cosine-softmax classification with cross-entropy,
+    while embeddings are learned through the shared backbone.
     """
     if debug_mode:
         batch_size = BATCH_SIZE
@@ -735,7 +635,7 @@ def train_embedding_model(
         try:
             classification_loss = tf.keras.losses.SparseCategoricalCrossentropy(
                 from_logits=True,
-                label_smoothing=ARC_FACE_LABEL_SMOOTHING,
+                label_smoothing=0.08,
             )
         except TypeError:
             classification_loss = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
@@ -745,9 +645,10 @@ def train_embedding_model(
             metrics=[tf.keras.metrics.SparseCategoricalAccuracy(name="accuracy")],
         )
     else:
+        # Fallback path for embedding-only models.
         embedding_model.compile(
             optimizer=tf.keras.optimizers.Adam(),
-            loss=_triplet_loss,
+            loss="mse",
         )
 
     history = embedding_model.fit(
@@ -759,7 +660,7 @@ def train_embedding_model(
         callbacks=callbacks,
     )
 
-    if train_df is not None and not debug_mode:
+    if train_df is not None and not debug_mode and save_profile_heatmap:
         try:
             from .profiles import plot_profile_similarity_heatmap
 

@@ -1,10 +1,12 @@
-from typing import Tuple
+"""Speaker embedding model components.
+
+This module defines the neural network layers and embedding model
+used to convert MFCC features into fixed-size speaker vectors.
+"""
 
 import tensorflow as tf
 from tensorflow.keras import layers, models
-
 from .config import NUM_MFCC, MFCC_TIME_STEPS, EMBEDDING_DIM
-
 
 @tf.keras.utils.register_keras_serializable(package='speakerid')
 class CosineDense(layers.Layer):

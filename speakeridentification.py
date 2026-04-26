@@ -1,10 +1,10 @@
-"""Speaker identification pipeline entrypoint (1s window, modularized).
+"""Speaker identification pipeline entrypoint using 2s audio windows.
 
 This script orchestrates the full workflow using the speakerid package:
 
 - Load LibriSpeech metadata and audio file paths
 - Create a stratified train/test split by speaker
-- Build and train a single 1-second end-to-end model
+- Build and train a single 2-second end-to-end model
 - Derive 128-d speaker embeddings and voice profiles
 - Run a stitched-stream cosine-similarity demo
 
@@ -16,6 +16,7 @@ Run inside the project venv, e.g.:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -53,12 +54,11 @@ from speakerid.config import (
     NUM_MFCC,
 )
 from speakerid.data import build_master_dataframe, summarize_corpus, train_test_split_speakers
-from speakerid.model import build_embedding_model, get_embedding_model
+from speakerid.model import CosineDense, StatsPooling, build_embedding_model, get_embedding_model
 from speakerid.mfcc_extraction import extract_mfcc_from_waveform
 from speakerid.training import create_datasets, train_embedding_model, hyperparameter_search, generate_unknown_audio
 from speakerid.profiles import generate_voice_profiles
 from speakerid.demo import run_demo, run_open_set_evaluation
-from speakerid.live_demo import run_live_demo
 from speakerid.download import ensure_librispeech_available
 
 
@@ -151,8 +151,6 @@ def _plot_architecture_info(images_dir: str, model: tf.keras.Model) -> None:
     file_path = os.path.join(images_dir, 'architecture_layers.png')
     plt.savefig(file_path, bbox_inches='tight', dpi=150)
     plt.close()
-
-
 
 
 def _get_history_series(history, keys, default=None):
@@ -248,36 +246,6 @@ def _plot_training_history(history, images_dir: str) -> None:
         'training_open_set_metrics.png',
     )
 
-
-def _plot_hyperparameter_search_results(trial_reports: list[dict], best_config: dict | None, images_dir: str) -> None:
-    if not trial_reports:
-        return
-
-    os.makedirs(images_dir, exist_ok=True)
-    learning_rates = [r['config']['learning_rate'] for r in trial_reports]
-    val_losses = [r['val_loss'] for r in trial_reports]
-    best_trial = next((r for r in trial_reports if r['config'] == best_config), None)
-
-    fig, ax = plt.subplots(figsize=(10, 5))
-    ax.plot(learning_rates, val_losses, marker='o', linewidth=2, color='tab:blue')
-    if best_trial is not None:
-        ax.scatter([best_trial['config']['learning_rate']], [best_trial['val_loss']], color='tab:red', s=100, zorder=3, label='best')
-
-    ax.set_xscale('log')
-    ax.set_xlabel('Learning rate')
-    ax.set_ylabel('Validation loss')
-    ax.set_title('Hyperparameter tuning: learning rate sweep')
-    ax.grid(True, linestyle='--', alpha=0.3)
-    if best_trial is not None:
-        ax.legend()
-        subtitle = f"Best lr={best_config.get('learning_rate'):.5f}, val_loss={best_trial['val_loss']:.4f}"
-        ax.text(0.98, 0.02, subtitle, transform=ax.transAxes, ha='right', va='bottom', fontsize=9, bbox=dict(facecolor='white', alpha=0.7))
-
-    plt.tight_layout()
-    plt.savefig(os.path.join(images_dir, 'hyperparameter_selection.png'), dpi=150)
-    plt.close()
-
-
 def _plot_demo_results(images_dir: str, demo_accuracy: float, open_set_report: dict | None = None) -> None:
     os.makedirs(images_dir, exist_ok=True)
     labels = ['Demo accuracy']
@@ -365,7 +333,45 @@ def _build_subset_noise_plots(master_df: pd.DataFrame, images_dir: str) -> None:
     plt.close()
 
 
+def _load_saved_embedding_model(model_path: str) -> tf.keras.Model:
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Saved model not found: {model_path}")
+
+    try:
+        model = tf.keras.models.load_model(
+            model_path,
+            compile=False,
+            custom_objects={
+                "CosineDense": CosineDense,
+                "StatsPooling": StatsPooling,
+            },
+        )
+    except Exception:
+        model = tf.keras.models.load_model(model_path, compile=False)
+
+    return get_embedding_model(model)
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Train or run demo for speaker identification.")
+    parser.add_argument(
+        "--demo-only",
+        action="store_true",
+        help="Skip training and run the demo using a saved embedding model.",
+    )
+    parser.add_argument(
+        "--model-path",
+        default=os.path.join(os.path.dirname(__file__), OUTPUT_MODELS_DIR, "speaker_id_embedding_model.keras"),
+        help="Path to a saved Keras embedding model used for --demo-only mode.",
+    )
+    parser.add_argument(
+        "--unknown-ratio",
+        type=float,
+        default=0.25,
+        help="Fraction of stitched demo segments to synthesize as unknown audio.",
+    )
+    args = parser.parse_args()
+
     # deterministic seeds for debug/repeatable behavior
     np.random.seed(42)
     tf.random.set_seed(42)
@@ -446,9 +452,6 @@ def main() -> int:
     plt.close()
     print(f"Saved histogram to {hist_path}")
 
-    # Background noise comparison removed per request (not needed).
-    pass
-
     # Build subset-specific noise/waveform/spectrogram figures (100/360/500)
     try:
         _build_subset_noise_plots(master_df, images_dir)
@@ -524,6 +527,54 @@ def main() -> int:
     plt.close()
     print(f'Saved subset speaker distribution to {subset_plot_path}')
 
+    if args.demo_only:
+        print(f"Loading saved model for demo-only run: {args.model_path}")
+        try:
+            embedding_model = _load_saved_embedding_model(args.model_path)
+        except Exception as exc:
+            print(f"Could not load saved model: {exc}")
+            return 1
+
+        print(
+            f"Generating voice profiles for {NUM_PROFILE_SPEAKERS} speakers "
+            f"with {SEGMENTS_PER_PROFILE} segments each ({WINDOW_DURATION_SECONDS}s)."
+        )
+        profiles = generate_voice_profiles(
+            embedding_model,
+            train_df,
+        )
+        print(f"Generated {len(profiles)} voice profiles.")
+        if not profiles:
+            print("No voice profiles could be generated; aborting demo.")
+            return 1
+
+        cosine_threshold = COSINE_MIN_CONFIDENCE
+        open_set_report = None
+        if OPEN_SET_MODE:
+            open_set_report = run_open_set_evaluation(embedding_model, profiles, test_df, known_df=train_df)
+            print("Open-set evaluation:")
+            print(f"  samples evaluated: {open_set_report['samples_evaluated']}")
+            print(f"  open-set accuracy: {open_set_report['open_set_accuracy']:.4f}")
+            print(f"  known (seen speaker) recall: {open_set_report['known_recall']:.4f}")
+            print(f"  unknown (unseen speaker) recall: {open_set_report['unknown_recall']:.4f}")
+            print(f"  cosine threshold: {open_set_report['threshold']:.2f}")
+            if open_set_report.get('eer_threshold') is not None:
+                cosine_threshold = float(open_set_report['eer_threshold'])
+                print(f"  using EER threshold for demo: {cosine_threshold:.4f}")
+
+        accuracy = run_demo(
+            embedding_model,
+            profiles,
+            train_df,
+            cosine_threshold=cosine_threshold,
+            unknown_ratio=args.unknown_ratio,
+            images_dir=images_dir,
+            open_set_report=open_set_report if OPEN_SET_MODE else None,
+        )
+        print(f"Overall demo accuracy: {accuracy:.2f}%")
+        _plot_demo_results(images_dir, accuracy, open_set_report if OPEN_SET_MODE else None)
+        return 0
+
     # 4. Build model and embedding model (TDNN architecture)
     print(f"Building {WINDOW_DURATION_SECONDS}s speaker identification model...")
 
@@ -560,11 +611,6 @@ def main() -> int:
                 results_dir=results_dir,
             )
             print(f"Using tuned hyperparams: {best_config}")
-            try:
-                _plot_hyperparameter_search_results(trial_reports, best_config, images_dir)
-                print(f"Saved hyperparameter tuning chart to {os.path.join(images_dir, 'hyperparameter_selection.png')}")
-            except Exception as exc:
-                print(f"Could not create hyperparameter tuning plot: {exc}")
     else:
         embedding_model = build_embedding_model(num_classes=num_classes)
 
@@ -592,6 +638,7 @@ def main() -> int:
         test_df=test_df,
         profile_speakers=NUM_PROFILE_SPEAKERS,
         segments_per_speaker=SEGMENTS_PER_PROFILE,
+        save_profile_heatmap=False,
     )
 
     # remove existing old checkpoint if found (cleanup from previous runs)
@@ -836,6 +883,7 @@ def main() -> int:
         profiles,
         train_df,
         cosine_threshold=cosine_threshold,
+        unknown_ratio=args.unknown_ratio,
         images_dir=images_dir,
         open_set_report=open_set_report if OPEN_SET_MODE else None,
     )
@@ -843,34 +891,25 @@ def main() -> int:
     print(f"Overall demo accuracy: {accuracy:.2f}%")
     _plot_demo_results(images_dir, accuracy, open_set_report if OPEN_SET_MODE else None)
 
-    # 10. Optional live demo with audio playback
-    print("\nStarting live audio demo...")
-    print("(Ensure your speakers are on; Ctrl+C to stop early.)")
-    try:
-        run_live_demo(embedding_model, profiles, train_df)
-    except Exception as exc:
-        print(f"Live demo failed: {exc}")
-
-    # 11. Write a model description / requirements file
+    # 10. Write a model description / requirements file
     desc_path = os.path.join(models_dir, "model_requirements.txt")
     with open(desc_path, "w") as f:
         f.write(
-            f"Speaker Embedding Model ({WINDOW_DURATION_SECONDS}s) Requirements\n"
-            "---------------------------------------------\n"
-            f"Sample rate: {WINDOW_LENGTH / WINDOW_DURATION_SECONDS:.0f} Hz (configured SAMPLE_RATE)\n"
-            f"Window duration: {WINDOW_DURATION_SECONDS} seconds\n"
-            f"Window length (samples): {WINDOW_LENGTH}\n"
-            "Input tensor shape: (1, WINDOW_LENGTH) float32 (mono PCM)\n"
-            "Internal features: MFCCs computed via tf.signal (frame_length=512, frame_step=256, num_mfcc=64)\n"
-            "Embedding dimension: 64 (dense layer 'embedding')\n"
-            f"Training batch size: {BATCH_SIZE}\n"
-            f"Training epochs: {EPOCHS}\n"
-            f"Voice profile speakers: {NUM_PROFILE_SPEAKERS}\n"
-            f"Segments per profile: {SEGMENTS_PER_PROFILE} ({WINDOW_DURATION_SECONDS}s each)\n"
-            f"Demo segments: {NUM_DEMO_SEGMENTS} (stitched {WINDOW_DURATION_SECONDS}s windows)\n"
-            "Cosine similarity: used to match stream embeddings to voice profiles\n"
-            "Cosine confidence threshold: COSINE_MIN_CONFIDENCE from config (segments below this may be UNKNOWN)\n"
-            "Output tensor shape (TFLite): (1, 128) float32 embedding vector.\n"
+            f"Speaker Embedding Model ({WINDOW_DURATION_SECONDS}s) Requirements: \n"
+            f"- Sample rate: {WINDOW_LENGTH / WINDOW_DURATION_SECONDS:.0f} Hz (configured SAMPLE_RATE)\n"
+            f"- Window duration: {WINDOW_DURATION_SECONDS} seconds\n"
+            f"- Window length (samples): {WINDOW_LENGTH}\n"
+            f"- Input tensor shape: (1, {MFCC_TIME_STEPS}, {NUM_MFCC}, 1) float32 (MFCC features)\n"
+            f"- Internal features: MFCCs computed via tf.signal (frame_length=512, frame_step=160, num_mfcc=40)\n"
+            f"- Embedding dimension: 128 (dense layer 'embedding')\n"
+            f"- Training batch size: {BATCH_SIZE}\n"
+            f"- Training epochs: {EPOCHS}\n"
+            f"- Voice profile speakers: {NUM_PROFILE_SPEAKERS}\n"
+            f"- Segments per profile: {SEGMENTS_PER_PROFILE} ({WINDOW_DURATION_SECONDS}s each)\n"
+            f"- Demo segments: {NUM_DEMO_SEGMENTS} (stitched {WINDOW_DURATION_SECONDS}s windows)\n"
+            f"- Cosine similarity: used to match stream embeddings to voice profiles\n"
+            f"- Cosine confidence threshold: COSINE_MIN_CONFIDENCE from config (segments below this may be UNKNOWN)\n"
+            f"- Output tensor shape (TFLite): (1, 128) float32 embedding vector.\n"
         )
     print(f"Wrote model requirements file to {desc_path}")
     return 0

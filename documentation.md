@@ -2,82 +2,135 @@
 
 ## Overview
 
-This repository builds a speaker identification pipeline using LibriSpeech audio, MFCC features, and a TDNN-style embedding model.
-The project trains an embedding model that learns speaker representations and evaluates it with an open-set demo.
+This repository contains a speaker identification pipeline built using LibriSpeech audio data, MFCC feature extraction, and a small neural embedding model.
+The goal is not just to classify a fixed set of speakers, but to learn a speaker representation that works in an open-set setting: the model should recognize known voices while also flagging unknown or out-of-scope audio.
 
-## Key files and purpose
+## What this project does
+
+- Downloads and prepares LibriSpeech audio files.
+- Extracts fixed-length audio segments and converts them into MFCC feature frames.
+- Trains a speaker embedding model that maps speech segments into a 128-dimensional vector space.
+- Uses cosine similarity to compare new audio against stored speaker profiles.
+- Evaluates the system with both closed-set and open-set measures.
+- Saves model artifacts, training history, and visual reports under `output/`.
+
+## How the pipeline works
+
+1. `speakeridentification.py` is the main script and workflow controller.
+   - It collects file paths and metadata from the LibriSpeech dataset.
+   - It builds a speaker-wise train/test split so data from the same speaker is separated.
+   - It prepares training and validation datasets based on 2-second audio windows.
+
+2. Audio preprocessing converts raw waveform segments into MFCC matrices.
+   - Each 2-second segment is converted to 40 MFCC coefficients.
+   - The resulting feature tensor has a fixed shape so it can be fed to the model.
+   - This conversion happens in `speakerid/mfcc_extraction.py`.
+
+3. `speakerid/model.py` defines the speaker embedding network.
+   - The model processes MFCC input with a series of convolutional blocks.
+   - It pools temporal information and produces a fixed-size 128-D embedding.
+   - The model can also optionally include a classification head for speaker labels.
+
+4. `speakerid/training.py` builds `tf.data` datasets and trains the model.
+   - Training uses batch-hard triplet-style loss to separate speaker embeddings.
+   - The validation path is deterministic and does not apply random crop augmentation.
+   - Extra augmentation like noise, pitch change, and reverberation is used on training data.
+
+5. `speakerid/profiles.py` builds speaker profiles from multiple segments.
+   - It averages several segment embeddings per speaker into a profile vector.
+   - This profile is used as the reference for speaker matching.
+
+6. `speakerid/demo.py` runs evaluation and reporting.
+   - It tests the model on stitched audio sequences.
+   - It computes open-set metrics such as unknown recall and ROC/AUC.
+   - It produces graphs for score distributions, confusion, and demo accuracy.
+
+## Main files and purpose
 
 ### `speakeridentification.py`
 
-- Main entrypoint for the pipeline.
-- Loads LibriSpeech metadata and audio files.
-- Builds train/test splits by speaker.
-- Creates tf.data datasets and trains the model.
-- Saves training history and report images.
-- Runs open-set evaluation and demo prediction experiments.
-- Exports the final Keras and TFLite models.
+- Controls the full pipeline from data setup to model save.
+- Sets run parameters and output directories.
+- Trains the model and optionally exports it to TFLite.
+- Runs the open-set evaluation demo.
 
 ### `speakerid/config.py`
 
-- Central configuration for audio settings, dataset selection, training parameters, and output paths.
-- Controls how much training data is used and how many epochs are run.
+- Centralized settings for audio, model, dataset, and output paths.
+- Defines window length, MFCC dimensions, batch sizes, and dataset names.
+- Makes it easy to change the behavior of the entire pipeline.
 
 ### `speakerid/data.py`
 
-- Scans LibriSpeech files and assembles a master dataframe.
-- Filters speakers with enough samples.
-- Performs per-speaker train/test split.
-- Injects unknown/noise examples into training only.
+- Reads LibriSpeech metadata and builds a file list.
+- Filters speakers with enough segments for training and testing.
+- Splits data by speaker so evaluation remains realistic.
+
+### `speakerid/mfcc_extraction.py`
+
+- Converts waveform audio into MFCC feature tensors.
+- Handles padding/trimming to fixed 2-second windows.
+- Builds mel filterbanks and computes discrete cosine transform values.
 
 ### `speakerid/model.py`
 
-- Defines the TDNN-style speaker embedding model.
-- Uses 1D convolutions over MFCC frames and a final embedding vector.
-- Adds an optional classification head for joint learning.
+- Defines the speaker embedding network architecture.
+- Includes a cosine projection layer for angular margin training.
+- Provides the embedding output used in matching and profile generation.
 
 ### `speakerid/training.py`
 
-- Creates tf.data pipelines for MFCC training and validation.
-- Trains the model using triplet-style embedding loss with an optional classification head.
-- Stores training history and returns a history object.
+- Builds training and validation `tf.data.Dataset` pipelines.
+- Applies augmentations to training audio for better robustness.
+- Trains the model with triplet-style or classification loss.
+- Saves training history and optionally generates additional plots.
+
+### `speakerid/profiles.py`
+
+- Builds speaker voice profiles from segment embeddings.
+- Cleans and averages embeddings to form stable speaker references.
+- Generates visualizations such as t-SNE plots for inspection.
 
 ### `speakerid/demo.py`
 
-- Runs a stitched-demo that predicts speaker labels segment-by-segment.
-- Computes demo accuracy and open-set metrics.
-- Generates report images for demo accuracy and score distributions.
+- Runs evaluation on new or stitched audio sequences.
+- Measures classification performance and open-set detection.
+- Writes visual reports for demo behavior and model scores.
 
-### `app.py`
+## Output files
 
-- User-facing application shell.
-- Not the main training script.
+The project saves useful artifacts under `output/`:
 
-## Generated report images
+- `output/images/` contains summary plots and evaluation images.
+- `output/models/` contains saved Keras and TFLite model files.
+- `output/results/` contains JSON reports, training history, and metrics.
+- `output/corpus/` contains dataset summaries and speaker stats.
 
-The pipeline saves report images to `output/images` such as:
+Common image outputs include:
 
 - `training_val_loss.png`
-- `classification_loss.png`
-- `embedding_loss.png`
 - `training_val_accuracy.png`
+- `embedding_loss.png`
 - `demo_results.png`
 - `demo_score_histogram.png`
-- `demo_segment_scores.png`
-- `architecture_layers.png`
-- `embedding_tsne.png`
 - `open_set_roc_curve.png`
-- `subset_noise_comparison.png`
+- `embedding_tsne.png`
+- `architecture_layers.png`
 
-## How it works
+## Why this setup?
 
-1. `speakeridentification.py` loads LibriSpeech and builds a dataset.
-2. `speakerid/training.py` creates MFCC-based tf.data datasets and trains the model.
-3. The embedding model is saved and optionally exported to TFLite.
-4. `speakerid/demo.py` evaluates the model on a stitched audio stream and produces demo accuracy images.
-5. The output images can be used directly in the report.
+This project is designed to show how speaker recognition can be built as an embedding problem rather than a simple classifier.
+A speaker embedding model learns a compact vector for each voice, which makes it easier to compare new audio against existing speaker profiles and to detect unknown voices.
+
+## Running the project
+
+1. Install dependencies from `requirements.txt`.
+2. Prepare LibriSpeech data using the download/extraction utilities.
+3. Run `speakeridentification.py` to train the model and generate reports.
+4. Check `output/` for saved models, metrics, and plots.
 
 ## Notes
 
-- The model is evaluated more effectively through demo accuracy and open-set ROC metrics than through standard validation accuracy.
-- The architecture layer image is the main model diagram used for the report.
-- The confusion matrix is not generated for large open-set speaker sets because it is not meaningful in that evaluation mode.
+- The model is mainly evaluated using open-set metrics and demo behavior, not just standard validation accuracy.
+- The project uses 2-second audio windows at 16 kHz for feature extraction.
+- The pipeline is written to support speaker profiles and cosine similarity matching.
