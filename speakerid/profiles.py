@@ -5,7 +5,7 @@ cleans profile vectors, and creates t-SNE plots for inspection.
 """
 
 import os
-from typing import Dict, List
+from typing import Dict, Optional
 import matplotlib.pyplot as plt
 import numpy as np
 import librosa

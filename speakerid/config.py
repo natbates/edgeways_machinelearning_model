@@ -49,7 +49,7 @@ MIN_SAMPLES_PER_SPEAKER = 2
 TEST_SIZE = 0.2 # fraction of speakers to hold out for testing
 RANDOM_STATE = 42 # for reproducibility of train/test splits and shuffling
 
-TARGET_SPEAKERS_CLEAN_100 = 300 # number of speakers to target from the clean-100 subset
+TARGET_SPEAKERS_CLEAN_100 = 251 # number of speakers to target from the clean-100 subset
 TARGET_SPEAKERS_CLEAN_360 = 250 # number of speakers to target from the clean-360 subset 
 TARGET_SPEAKERS_OTHER_500 = 150 # number of speakers to target from the other-500 subset 
 
